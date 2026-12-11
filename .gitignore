@@ -1,0 +1,9 @@
+node_modules
+.data
+.env
+*.log
+# Uploaded images: keep the folders, not the files
+uploads/**/*
+!uploads/**/
+!uploads/**/.gitkeep
+!uploads/README.md
