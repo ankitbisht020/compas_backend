@@ -245,6 +245,13 @@ const CANCELLATION: LegalSeed = {
       ],
     },
     {
+      heading: 'Trips with their own rules',
+      blocks: [
+        'A few organisers, with our agreement, set different refund rules for a trip, or make it non-refundable. When a trip has its own rules, the trip page and checkout show them before you pay, and they apply instead of the steps above.',
+        'Your booking always follows the rules shown when you booked, even if the trip’s rules change later.',
+      ],
+    },
+    {
       heading: 'Cancelling part of a booking',
       blocks: [
         'Cancelling in the app cancels the whole booking. If only some travellers in your booking can’t come, contact us before cancelling.',
@@ -392,7 +399,7 @@ export const FAQ_SEED: FaqSeed[] = [
     items: [
       {
         q: 'How much do I get back if I cancel?',
-        a: `{{refund1Percent}} of what you've paid if you cancel {{refund1Days}}+ days before departure, {{refund2Percent}} from {{refund2Days}} days, {{refund3Percent}} from {{refund3Days}} days, and nothing after that. Your booking screen shows the exact amount for today.`,
+        a: `On most trips, {{refund1Percent}} of what you've paid if you cancel {{refund1Days}}+ days before departure, {{refund2Percent}} from {{refund2Days}} days, {{refund3Percent}} from {{refund3Days}} days, and nothing after that. A few trips have their own rules, shown on the trip page before you pay. Your booking screen shows the exact amount for today.`,
         policy: 'cancellation',
       },
       {

@@ -2,6 +2,7 @@ import { and, arrayContains, asc, countDistinct, desc, eq, gt, gte, ilike, inArr
 import type { AppContext } from '../context.ts';
 import type { Db, Tx } from '../db/client.ts';
 import { departures, organisers, reviews, seatHolds, tripPhotos, trips, type Category } from '../db/schema.ts';
+import { STANDARD_REFUND_RULES } from '../domain/pricing.ts';
 import { clock, todayIso } from '../lib/clock.ts';
 import { notFound } from '../lib/errors.ts';
 
@@ -34,7 +35,7 @@ export function toOrganiserDto(o: OrganiserRow) {
   };
 }
 
-export type DepartureDto = { id: string; start: string; seatsLeft: number };
+export type DepartureDto = { id: string; start: string; seatsLeft: number; price: number };
 export type PhotoDto = { url: string; caption?: string; credit?: string };
 type TripExtras = { photos: PhotoDto[]; rating: number; reviewCount: number };
 
@@ -102,6 +103,9 @@ export function toTripDto(trip: TripRow, organiser: OrganiserRow, deps: Departur
     reviewCount: extras.reviewCount,
     price: trip.price,
     days: trip.days,
+    nights: trip.nights ?? undefined,
+    ageMin: trip.ageMin ?? undefined,
+    ageMax: trip.ageMax ?? undefined,
     pickupCity: trip.pickupCity,
     pickupPoint: trip.pickupPoint,
     pickupTime: trip.pickupTime,
@@ -114,6 +118,8 @@ export function toTripDto(trip: TripRow, organiser: OrganiserRow, deps: Departur
     included: trip.included,
     excluded: trip.excluded,
     departures: deps,
+    /** Refund rules for bookings made now. */
+    cancellation: trip.refundRules ?? STANDARD_REFUND_RULES,
   };
 }
 
@@ -147,7 +153,16 @@ export async function seatsLeft(db: Db | Tx, departureIds: string[]) {
   return new Map(rows.map((row) => [row.id, row.left]));
 }
 
-/** Open departures from today on, soonest first, grouped by trip. */
+/** Departures travellers can book: open, published and before their bookings close. */
+export function bookableDeparture() {
+  return and(
+    eq(departures.status, 'open'),
+    eq(departures.published, true),
+    sql`${departures.startDate} - ${departures.bookingsCloseDays} > ${todayIso()}::date`,
+  )!;
+}
+
+/** Bookable departures, soonest first, grouped by trip. */
 async function upcomingDepartures(db: Db, tripIds: string[]) {
   const byTrip = new Map<string, DepartureDto[]>();
   if (tripIds.length === 0) return byTrip;
@@ -157,16 +172,13 @@ async function upcomingDepartures(db: Db, tripIds: string[]) {
       id: departures.id,
       tripId: departures.tripId,
       start: departures.startDate,
+      price: departures.price,
       seatsLeft: sql<number>`greatest(${departures.capacity} - ${departures.seatsTaken} - coalesce(${held.seats}, 0), 0)::int`,
     })
     .from(departures)
     .leftJoin(held, eq(held.departureId, departures.id))
     .where(
-      and(
-        inArray(departures.tripId, tripIds),
-        eq(departures.status, 'open'),
-        gte(departures.startDate, todayIso()),
-      ),
+      and(inArray(departures.tripId, tripIds), bookableDeparture()),
     )
     .orderBy(asc(departures.startDate));
   for (const { tripId, ...dep } of rows) {
@@ -273,7 +285,7 @@ export async function listCities(ctx: AppContext) {
     .select({ name: trips.pickupCity, trips: countDistinct(trips.id) })
     .from(trips)
     .innerJoin(departures, eq(departures.tripId, trips.id))
-    .where(and(eq(trips.status, 'published'), eq(departures.status, 'open'), gte(departures.startDate, todayIso())))
+    .where(and(eq(trips.status, 'published'), bookableDeparture()))
     .groupBy(trips.pickupCity)
     .orderBy(desc(countDistinct(trips.id)), asc(trips.pickupCity));
   return rows;

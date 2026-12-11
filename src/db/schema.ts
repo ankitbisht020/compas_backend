@@ -43,8 +43,44 @@ export const organisers = pgTable('organisers', {
   basedIn: text(),
   /** A few sentences about the organiser, shown on their profile. */
   about: text(),
+  /** From partner sign-up: "Proprietorship", "Partnership", "LLP", "Private limited", "Other". */
+  businessType: text(),
+  /** Instagram handle or website. */
+  instagram: text(),
+  /** How many trips they run each month, as chosen at sign-up, e.g. "1–3". */
+  tripsPerMonth: text(),
+  /**
+   * Set by a Compass admin. When false (the default) every trip uses the standard Compass
+   * refund rules; when true the organiser may set refund rules per trip.
+   */
+  customCancellation: boolean().notNull().default(false),
+  /** No commission on bookings for departures starting before this date (launch offer). */
+  commissionFreeUntil: date({ mode: 'string' }),
   ...timestamps,
 });
+
+/** People who can sign in to the organiser portal for an organiser. One organiser per person. */
+export const organiserMembers = pgTable(
+  'organiser_members',
+  {
+    organiserId: text()
+      .notNull()
+      .references(() => organisers.id, { onDelete: 'cascade' }),
+    userId: uuid()
+      .notNull()
+      .unique()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    role: text({ enum: ['owner', 'staff'] }).notNull().default('owner'),
+    ...timestamps,
+  },
+  (t) => [primaryKey({ columns: [t.organiserId, t.userId] })],
+);
+
+/**
+ * Refund rules for a trip. Each tier: cancel at least `daysBefore` days before departure and
+ * get `percent` of what was paid back. Later than the last tier, nothing.
+ */
+export type RefundRules = { refundable: boolean; tiers: { daysBefore: number; percent: number }[] };
 
 export type ItineraryDay = { title: string; body: string };
 
@@ -55,15 +91,19 @@ export const trips = pgTable(
     organiserId: text()
       .notNull()
       .references(() => organisers.id),
-    status: text({ enum: ['draft', 'published', 'archived'] }).notNull().default('draft'),
+    /** draft → in_review (Compass checks an organiser's first trips) → published. */
+    status: text({ enum: ['draft', 'in_review', 'published', 'archived'] }).notNull().default('draft'),
     title: text().notNull(),
     destination: text().notNull(),
     categories: text({ enum: CATEGORY_IDS }).array().notNull(),
     typeLabel: text().notNull(),
     difficulty: text({ enum: ['Easy', 'Moderate', 'Difficult'] }).notNull(),
-    /** Per person, GST included. */
+    /** "From" price per person, GST included: the lowest price of its bookable departures. */
     price: integer().notNull(),
     days: integer().notNull(),
+    nights: integer(),
+    ageMin: integer(),
+    ageMax: integer(),
     pickupCity: text().notNull(),
     pickupPoint: text().notNull(),
     pickupTime: text().notNull(),
@@ -75,6 +115,11 @@ export const trips = pgTable(
     itinerary: jsonb().$type<ItineraryDay[]>().notNull(),
     included: text().array().notNull(),
     excluded: text().array().notNull(),
+    /** Null: the standard Compass rules. Only organisers allowed custom rules can set this. */
+    refundRules: jsonb().$type<RefundRules>(),
+    submittedAt: timestamp({ withTimezone: true }),
+    /** Why Compass sent the trip back to draft, shown to the organiser. */
+    reviewNote: text(),
     ...timestamps,
     updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
@@ -109,6 +154,14 @@ export const departures = pgTable(
       .references(() => trips.id, { onDelete: 'cascade' }),
     startDate: date({ mode: 'string' }).notNull(),
     capacity: integer().notNull(),
+    /** Per person, GST included. */
+    price: integer().notNull(),
+    /** The organiser needs at least this many travellers to run the departure. */
+    minGroup: integer(),
+    /** Bookings stop this many days before the start date. */
+    bookingsCloseDays: integer().notNull().default(0),
+    /** Unpublished departures are only visible in the organiser portal. */
+    published: boolean().notNull().default(true),
     /** Seats on confirmed bookings. Changed only inside a transaction that locks this row. */
     seatsTaken: integer().notNull().default(0),
     status: text({ enum: ['open', 'cancelled'] }).notNull().default('open'),
@@ -137,6 +190,8 @@ export const users = pgTable('users', {
   emergencyName: text(),
   emergencyPhone: text(),
   whatsappOptIn: boolean().notNull().default(false),
+  /** Profile picture, a path inside the uploads folder, e.g. "users/<random>.jpg". */
+  avatarPath: text(),
   role: text({ enum: ['traveller', 'organiser', 'admin'] }).notNull().default('traveller'),
   ...timestamps,
   updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
@@ -252,6 +307,8 @@ export const bookings = pgTable(
     status: text({ enum: ['pending_payment', 'confirmed', 'cancelled', 'expired'] }).notNull(),
     refundAmount: integer(),
     cancelledBy: text({ enum: ['traveller', 'organiser', 'system'] }),
+    /** The trip's refund rules when this booking was made; null means the standard rules. */
+    refundRules: jsonb().$type<RefundRules>(),
     cancelledAt: timestamp({ withTimezone: true }),
     confirmedAt: timestamp({ withTimezone: true }),
     ...timestamps,

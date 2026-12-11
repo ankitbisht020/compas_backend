@@ -26,9 +26,9 @@ describe('catalogue', () => {
     const kasol = res.body.trips.find((trip: { id: string }) => trip.id === 'kasol-kheerganga');
     expect(kasol.organiser.name).toBe('Parvati Trails');
     expect(kasol.departures).toEqual([
-      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6 },
-      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11 },
-      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0 },
+      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, price: 7999 },
+      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, price: 7999 },
+      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, price: 7999 },
     ]);
   });
 

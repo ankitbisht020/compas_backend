@@ -22,6 +22,20 @@
       "when": 1796984597620,
       "tag": "0002_app_content",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796991384078,
+      "tag": "0003_partner_portal",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796992209059,
+      "tag": "0004_user_avatar",
+      "breakpoints": true
     }
   ]
 }

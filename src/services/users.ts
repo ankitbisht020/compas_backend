@@ -1,4 +1,5 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
 import type { AppContext } from '../context.ts';
 import {
   bookings,
@@ -14,12 +15,16 @@ import {
 } from '../db/schema.ts';
 import { clock, todayIso } from '../lib/clock.ts';
 import { ApiError, conflict, notFound } from '../lib/errors.ts';
+import { removeUpload, saveJpeg } from '../lib/uploads.ts';
+import { mediaUrl } from './catalog.ts';
 
 type UserRow = typeof users.$inferSelect;
 
-export function toUserDto(user: UserRow) {
+export function toUserDto(ctx: AppContext, user: UserRow) {
   return {
     id: user.id,
+    /** Profile picture link; undefined until the traveller adds one. */
+    avatarUrl: user.avatarPath ? mediaUrl(ctx, user.avatarPath) : undefined,
     phone: user.phone,
     name: user.name,
     email: user.email,
@@ -70,7 +75,25 @@ export async function updateProfile(ctx: AppContext, userId: string, update: Pro
     .where(eq(users.id, userId))
     .returning();
   if (!user) throw notFound('Your account');
-  return toUserDto(user);
+  return toUserDto(ctx, user);
+}
+
+/** Saves a new profile picture (a 512 px square) and removes the old one. */
+export async function setAvatar(ctx: AppContext, userId: string, image: Buffer) {
+  const current = await getUser(ctx, userId);
+  // A new random name each time, so apps never show a cached old picture.
+  const path = `users/${randomUUID()}.jpg`;
+  await saveJpeg(ctx, image, path, { width: 512, height: 512 });
+  const [user] = await ctx.db.update(users).set({ avatarPath: path, updatedAt: clock.now() }).where(eq(users.id, userId)).returning();
+  if (current.avatarPath) await removeUpload(ctx, current.avatarPath);
+  return toUserDto(ctx, user!);
+}
+
+export async function removeAvatar(ctx: AppContext, userId: string) {
+  const current = await getUser(ctx, userId);
+  const [user] = await ctx.db.update(users).set({ avatarPath: null, updatedAt: clock.now() }).where(eq(users.id, userId)).returning();
+  if (current.avatarPath) await removeUpload(ctx, current.avatarPath);
+  return toUserDto(ctx, user!);
 }
 
 export async function savedTripIds(ctx: AppContext, userId: string) {
@@ -98,7 +121,7 @@ export async function unsaveTrip(ctx: AppContext, userId: string, tripId: string
  * confirmed trip hasn't finished, since the organiser still needs the traveller's details.
  */
 export async function deleteAccount(ctx: AppContext, userId: string) {
-  await ctx.db.transaction(async (tx) => {
+  const avatar = await ctx.db.transaction(async (tx) => {
     const [user] = await tx.select().from(users).where(eq(users.id, userId)).for('update');
     if (!user) throw notFound('Your account');
 
@@ -142,8 +165,11 @@ export async function deleteAccount(ctx: AppContext, userId: string) {
         emergencyName: null,
         emergencyPhone: null,
         whatsappOptIn: false,
+        avatarPath: null,
         updatedAt: now,
       })
       .where(eq(users.id, userId));
+    return user.avatarPath;
   });
+  if (avatar) await removeUpload(ctx, avatar);
 }

@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { pino } from 'pino';
 import request from 'supertest';
 import { createApp } from '../src/app.ts';
@@ -34,8 +37,10 @@ export async function setup() {
       sent.push({ phone, code });
     },
   };
+  // Uploaded files go to a throwaway folder, not the real uploads/.
+  const uploads = mkdtempSync(join(tmpdir(), 'compass-uploads-'));
   const ctx: AppContext = {
-    config: loadConfig({ NODE_ENV: 'test' }),
+    config: loadConfig({ NODE_ENV: 'test', UPLOADS_DIR: uploads }),
     db: database.db,
     log: pino({ level: 'silent' }),
     sms,
@@ -56,5 +61,9 @@ export async function setup() {
     };
   }
 
-  return { api, ctx, sent, signIn, close: () => database.close() };
+  const close = async () => {
+    await database.close();
+    rmSync(uploads, { recursive: true, force: true });
+  };
+  return { api, ctx, sent, signIn, close };
 }
