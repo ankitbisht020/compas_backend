@@ -8,7 +8,6 @@
 import {
   boolean,
   date,
-  doublePrecision,
   index,
   integer,
   jsonb,
@@ -17,6 +16,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -39,6 +39,10 @@ export const organisers = pgTable('organisers', {
   since: integer().notNull(),
   tripsRun: integer().notNull().default(0),
   verified: boolean().notNull().default(false),
+  /** Where the organiser is based, e.g. "Kasol, Himachal Pradesh". */
+  basedIn: text(),
+  /** A few sentences about the organiser, shown on their profile. */
+  about: text(),
   ...timestamps,
 });
 
@@ -57,9 +61,6 @@ export const trips = pgTable(
     categories: text({ enum: CATEGORY_IDS }).array().notNull(),
     typeLabel: text().notNull(),
     difficulty: text({ enum: ['Easy', 'Moderate', 'Difficult'] }).notNull(),
-    /** Average review rating, 0 when there are no reviews yet. */
-    rating: doublePrecision().notNull().default(0),
-    reviewCount: integer().notNull().default(0),
     /** Per person, GST included. */
     price: integer().notNull(),
     days: integer().notNull(),
@@ -68,9 +69,8 @@ export const trips = pgTable(
     pickupTime: text().notNull(),
     maxGroup: integer().notNull(),
     trekKm: integer(),
-    /** Illustration palette used until trips have real photos. */
+    /** Illustration shown when a trip has no photos yet. */
     palette: text().notNull().default('sky'),
-    photoCount: integer().notNull().default(0),
     highlight: text(),
     itinerary: jsonb().$type<ItineraryDay[]>().notNull(),
     included: text().array().notNull(),
@@ -79,6 +79,25 @@ export const trips = pgTable(
     updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index().on(t.organiserId), index().on(t.status)],
+);
+
+/** Trip photos, in display order; the first is the cover. Files live in uploads/ (or cloud storage). */
+export const tripPhotos = pgTable(
+  'trip_photos',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    tripId: text()
+      .notNull()
+      .references(() => trips.id, { onDelete: 'cascade' }),
+    /** Path inside the uploads folder, e.g. "trips/kasol-kheerganga-1.jpg". */
+    path: text().notNull(),
+    position: integer().notNull(),
+    caption: text(),
+    /** Photographer and licence, shown on the photo, e.g. "Jane Doe · CC BY-SA 4.0". */
+    credit: text(),
+    ...timestamps,
+  },
+  (t) => [index().on(t.tripId, t.position)],
 );
 
 export const departures = pgTable(
@@ -93,6 +112,11 @@ export const departures = pgTable(
     /** Seats on confirmed bookings. Changed only inside a transaction that locks this row. */
     seatsTaken: integer().notNull().default(0),
     status: text({ enum: ['open', 'cancelled'] }).notNull().default('open'),
+    /** Set by the organiser; travellers see the leader 48 hours before departure. */
+    leaderName: text(),
+    leaderPhone: text(),
+    /** WhatsApp group invite for confirmed travellers on this departure. */
+    groupChatUrl: text(),
     ...timestamps,
   },
   (t) => [index().on(t.tripId, t.startDate)],
@@ -161,6 +185,23 @@ export const savedTrips = pgTable(
     ...timestamps,
   },
   (t) => [primaryKey({ columns: [t.userId, t.tripId] })],
+);
+
+/** People a traveller often books for, to fill in checkout quickly. */
+export const savedTravellers = pgTable(
+  'saved_travellers',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    name: text().notNull(),
+    gender: text({ enum: GENDERS }).notNull(),
+    dob: date({ mode: 'string' }).notNull(),
+    phone: text().notNull(),
+    ...timestamps,
+  },
+  (t) => [index().on(t.userId)],
 );
 
 /* ───────────────────────────── Bookings and money ───────────────────────────── */
@@ -258,6 +299,34 @@ export const payments = pgTable(
   (t) => [index().on(t.bookingId), index().on(t.providerOrderId)],
 );
 
+/* ───────────────────────────── Reviews ───────────────────────────── */
+
+/** One per completed booking. Trip ratings are worked out from these. */
+export const reviews = pgTable(
+  'reviews',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    tripId: text()
+      .notNull()
+      .references(() => trips.id, { onDelete: 'cascade' }),
+    /** Null for reviews imported from before Compass. */
+    bookingId: text()
+      .unique()
+      .references(() => bookings.id, { onDelete: 'set null' }),
+    userId: uuid().references(() => users.id, { onDelete: 'set null' }),
+    /** Shown on the review, e.g. "Priya N."; kept as written when the account is deleted. */
+    authorName: text().notNull(),
+    authorCity: text(),
+    /** 1 to 5 stars. */
+    rating: integer().notNull(),
+    body: text(),
+    /** First day of the departure the reviewer went on. */
+    tripDate: date({ mode: 'string' }),
+    ...timestamps,
+  },
+  (t) => [index().on(t.tripId, t.createdAt)],
+);
+
 /* ───────────────────────────── Private trip requests ───────────────────────────── */
 
 export const privateRequests = pgTable(
@@ -281,4 +350,62 @@ export const privateRequests = pgTable(
     ...timestamps,
   },
   (t) => [index().on(t.userId)],
+);
+
+/* ───────────────────────────── App content ───────────────────────────── */
+
+/**
+ * Small app-wide records stored as JSON, one per key, e.g. "company" (brand, legal name,
+ * support and grievance contacts). Shapes are checked in services/content.ts.
+ */
+export const settings = pgTable('settings', {
+  key: text().primaryKey(),
+  value: jsonb().notNull(),
+  updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+});
+
+/** A paragraph, or a bullet list when it's an array. */
+export type LegalBlock = string | string[];
+export type LegalSection = { heading: string; blocks: LegalBlock[] };
+
+/**
+ * Terms, privacy and the other policies. Every change is a new version, so the wording a
+ * traveller agreed to can always be found again. The app shows the newest version whose
+ * `effectiveFrom` has arrived. Text may contain placeholders such as {{depositPercent}} or
+ * {{supportEmail}}, filled in from the pricing rules and the company record when served.
+ */
+export const legalDocuments = pgTable(
+  'legal_documents',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    /** "terms", "privacy", "cancellation", "payments" */
+    slug: text().notNull(),
+    version: integer().notNull(),
+    /** Order in lists of policies. */
+    position: integer().notNull(),
+    title: text().notNull(),
+    summary: text().notNull(),
+    sections: jsonb().$type<LegalSection[]>().notNull(),
+    effectiveFrom: date({ mode: 'string' }).notNull(),
+    ...timestamps,
+  },
+  (t) => [unique().on(t.slug, t.version)],
+);
+
+/** Help centre questions, grouped by topic. Answers may use the same placeholders as policies. */
+export const faqs = pgTable(
+  'faqs',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    topic: text().notNull(),
+    /** Order across all questions; topics appear in the order of their first question. */
+    position: integer().notNull(),
+    question: text().notNull(),
+    answer: text().notNull(),
+    /** Slug of a policy to link to under the answer. */
+    policy: text(),
+    published: boolean().notNull().default(true),
+    ...timestamps,
+  },
+  (t) => [index().on(t.position)],
 );

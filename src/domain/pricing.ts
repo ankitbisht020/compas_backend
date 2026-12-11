@@ -46,11 +46,16 @@ export type RefundTier = {
   until: string | null;
 };
 
+/** Refund for cancelling at least `daysBefore` days before departure; later than the last step, nothing. */
+export const REFUND_SCHEDULE = [
+  { percent: 90, daysBefore: 30 },
+  { percent: 70, daysBefore: 15 },
+  { percent: 25, daysBefore: BALANCE_DAYS_BEFORE },
+] as const;
+
 export function refundTiers(departureIso: string): RefundTier[] {
   return [
-    { percent: 90, until: addDaysIso(departureIso, -30) },
-    { percent: 70, until: addDaysIso(departureIso, -15) },
-    { percent: 25, until: addDaysIso(departureIso, -BALANCE_DAYS_BEFORE) },
+    ...REFUND_SCHEDULE.map((step) => ({ percent: step.percent, until: addDaysIso(departureIso, -step.daysBefore) })),
     { percent: 0, until: null },
   ];
 }

@@ -8,8 +8,10 @@ import {
   departures,
   organisers,
   payments,
+  reviews,
   seatHolds,
   trips,
+  users,
   type Gender,
 } from '../db/schema.ts';
 import {
@@ -25,7 +27,7 @@ import {
 } from '../domain/pricing.ts';
 import { clock, secondsFromNow, todayIso } from '../lib/clock.ts';
 import { ApiError, badRequest, conflict, notFound } from '../lib/errors.ts';
-import { seatsLeft } from './catalog.ts';
+import { coverPhotos, seatsLeft, toReviewDto } from './catalog.ts';
 
 type BookingRow = typeof bookings.$inferSelect;
 type PaymentRow = typeof payments.$inferSelect;
@@ -39,12 +41,13 @@ const IST_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', ye
 async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
   if (rows.length === 0) return [];
   const ids = rows.map((b) => b.id);
-  const [tripRows, depRows, travellerRows, paymentRows] = await Promise.all([
+  const tripIds = [...new Set(rows.map((b) => b.tripId))];
+  const [tripRows, depRows, travellerRows, paymentRows, reviewRows, covers] = await Promise.all([
     ctx.db
       .select({ trip: trips, organiser: organisers })
       .from(trips)
       .innerJoin(organisers, eq(organisers.id, trips.organiserId))
-      .where(inArray(trips.id, [...new Set(rows.map((b) => b.tripId))])),
+      .where(inArray(trips.id, tripIds)),
     ctx.db.select().from(departures).where(inArray(departures.id, [...new Set(rows.map((b) => b.departureId))])),
     ctx.db.select().from(bookingTravellers).where(inArray(bookingTravellers.bookingId, ids)).orderBy(asc(bookingTravellers.position)),
     ctx.db
@@ -52,6 +55,8 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
       .from(payments)
       .where(and(inArray(payments.bookingId, ids), inArray(payments.status, ['paid', 'refunded'])))
       .orderBy(asc(payments.paidAt)),
+    ctx.db.select().from(reviews).where(inArray(reviews.bookingId, ids)),
+    coverPhotos(ctx, tripIds),
   ]);
   const tripById = new Map(tripRows.map((r) => [r.trip.id, r]));
   const depById = new Map(depRows.map((d) => [d.id, d]));
@@ -65,6 +70,11 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
     const start = dep.startDate;
     const end = addDaysIso(start, trip.days - 1);
     const tier = refundTierOn(start, today);
+    const confirmed = b.status === 'confirmed';
+    const isPast = end < today;
+    // The organiser names the leader any time; travellers see them 48 hours before departure.
+    const leaderFrom = addDaysIso(start, -2);
+    const review = reviewRows.find((r) => r.bookingId === b.id);
     return {
       id: b.id,
       status: b.status,
@@ -93,12 +103,25 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
         destination: trip.destination,
         days: trip.days,
         palette: trip.palette,
+        photo: covers.get(trip.id),
         pickupCity: trip.pickupCity,
         pickupPoint: trip.pickupPoint,
         pickupTime: trip.pickupTime,
         organiser: { id: organiser.id, name: organiser.name, initials: organiser.initials },
       },
-      departure: { id: dep.id, start, end },
+      departure: {
+        id: dep.id,
+        start,
+        end,
+        /** "YYYY-MM-DD" from which the trip leader's details are shared. */
+        leaderFrom,
+        leader:
+          confirmed && dep.leaderName && dep.leaderPhone && today >= leaderFrom
+            ? { name: dep.leaderName, phone: dep.leaderPhone }
+            : undefined,
+        groupChatUrl: confirmed && !isPast ? (dep.groupChatUrl ?? undefined) : undefined,
+      },
+      review: review ? toReviewDto(review) : undefined,
       summary: {
         paid: paidTotal,
         balance: b.status === 'confirmed' ? Math.max(b.total - paidTotal, 0) : 0,
@@ -106,7 +129,8 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
         noRefundFrom: noRefundFrom(start),
         refundPercentNow: tier.percent,
         refundIfCancelledNow: refundAmount(paidTotal, tier.percent),
-        isPast: end < today,
+        isPast,
+        canReview: confirmed && isPast && !review,
       },
     };
   });
@@ -478,5 +502,44 @@ export async function cancelBooking(ctx: AppContext, userId: string, code: strin
   });
 
   if (refund > 0) await refundPayments(ctx, paid, refund);
+  return getMyBooking(ctx, userId, code);
+}
+
+/* ───────────────────────────── Reviews ───────────────────────────── */
+
+/** "Aarav Mehta" → "Aarav M." */
+function shortName(name: string) {
+  const [first, ...rest] = name.trim().split(/\s+/);
+  const last = rest.at(-1);
+  return last ? `${first} ${last[0]!.toUpperCase()}.` : first!;
+}
+
+/** A traveller rates a trip they finished. One review per booking. */
+export async function reviewBooking(ctx: AppContext, userId: string, code: string, input: { rating: number; body?: string }) {
+  const booking = await ownBookingRow(ctx, userId, code);
+  if (booking.status !== 'confirmed') throw conflict('not_reviewable', 'Only trips you went on can be reviewed.');
+  const [dep] = await ctx.db.select().from(departures).where(eq(departures.id, booking.departureId)).limit(1);
+  const [trip] = await ctx.db.select({ days: trips.days }).from(trips).where(eq(trips.id, booking.tripId)).limit(1);
+  if (!dep || !trip) throw notFound('That booking');
+  if (addDaysIso(dep.startDate, trip.days - 1) >= todayIso()) {
+    throw conflict('trip_not_finished', 'You can review this trip once it has finished.');
+  }
+  const [author] = await ctx.db.select({ name: users.name, city: users.city }).from(users).where(eq(users.id, userId)).limit(1);
+  const inserted = await ctx.db
+    .insert(reviews)
+    .values({
+      tripId: booking.tripId,
+      bookingId: booking.id,
+      userId,
+      authorName: shortName(author?.name ?? 'Compass traveller'),
+      authorCity: author?.city,
+      rating: input.rating,
+      body: input.body,
+      tripDate: dep.startDate,
+      createdAt: clock.now(),
+    })
+    .onConflictDoNothing({ target: reviews.bookingId })
+    .returning({ id: reviews.id });
+  if (inserted.length === 0) throw conflict('already_reviewed', 'You have already reviewed this trip.');
   return getMyBooking(ctx, userId, code);
 }
