@@ -1,6 +1,17 @@
 import { and, desc, eq, isNull, sql } from 'drizzle-orm';
 import type { AppContext } from '../context.ts';
-import { bookings, departures, otpChallenges, savedTrips, sessions, trips, users, type Gender } from '../db/schema.ts';
+import {
+  bookings,
+  departures,
+  otpChallenges,
+  reviews,
+  savedTravellers,
+  savedTrips,
+  sessions,
+  trips,
+  users,
+  type Gender,
+} from '../db/schema.ts';
 import { clock, todayIso } from '../lib/clock.ts';
 import { ApiError, conflict, notFound } from '../lib/errors.ts';
 
@@ -110,6 +121,12 @@ export async function deleteAccount(ctx: AppContext, userId: string) {
 
     const now = clock.now();
     await tx.delete(savedTrips).where(eq(savedTrips.userId, userId));
+    await tx.delete(savedTravellers).where(eq(savedTravellers.userId, userId));
+    // Reviews stay for other travellers, without the name or city of who wrote them.
+    await tx
+      .update(reviews)
+      .set({ userId: null, authorName: 'Former traveller', authorCity: null })
+      .where(eq(reviews.userId, userId));
     await tx.delete(otpChallenges).where(eq(otpChallenges.phone, user.phone));
     await tx.update(sessions).set({ revokedAt: now }).where(and(eq(sessions.userId, userId), isNull(sessions.revokedAt)));
     await tx

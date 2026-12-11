@@ -49,6 +49,8 @@ export const tripQuery = z.object({
     .optional(),
   maxPrice: z.coerce.number().int().positive().optional(),
   organiser: z.string().max(60).optional(),
+  /** Pickup city. */
+  from: z.string().max(60).optional(),
   sort: z.enum(TRIP_SORTS).optional(),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 });
@@ -81,6 +83,20 @@ export const confirmPaymentBody = z.object({
     .object({ method: z.enum(PAYMENT_METHODS).optional(), fail: z.boolean().optional() })
     .loose()
     .optional(),
+});
+
+const pastDate = isoDate.refine((v) => v < todayIso(), 'Date of birth must be in the past.');
+
+export const travellerBody = z.object({
+  name,
+  gender: z.enum(GENDERS),
+  dob: pastDate,
+  phone,
+});
+
+export const reviewBody = z.object({
+  rating: z.number().int().min(1, 'Choose 1 to 5 stars.').max(5, 'Choose 1 to 5 stars.'),
+  body: z.string().trim().max(1000).optional().transform((v) => v || undefined),
 });
 
 export const requestBody = z.object({

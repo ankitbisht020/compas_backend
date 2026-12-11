@@ -18,14 +18,23 @@ start. To use a real Postgres instead, start one (`docker compose up -d`) and se
 `.env` (copy `.env.example`).
 
 Images are saved in `./uploads` (`trips/`, `organisers/`, `users/`) and served at
-`http://localhost:4000/uploads/<path>`; see `uploads/README.md`.
+`http://localhost:4000/uploads/<path>`; see `uploads/README.md`. The database stores paths relative to
+that folder (`trips/brahmatal-1.jpg`) and the API returns `MEDIA_BASE_URL` + path (default `/uploads`, so
+the app prefixes its API address). Point `MEDIA_BASE_URL` at a CDN or bucket later without touching
+the data.
 
 Node 24 runs the TypeScript files directly, so there is no build step.
 
 ### Demo data
 
-The same catalogue the mobile app shows (7 trips, 5 organisers, departures Dec 2026 – Jan 2027),
-plus a demo traveller: **+91 98765 43210** (Aarav Mehta) with two bookings and a private request.
+12 trips from 7 organisers, leaving from Delhi, Dehradun, Rishikesh, Mumbai and Bengaluru
+(departures Dec 2026 – Jan 2027), with 44 traveller reviews and 36 real photos. The photos are from
+Wikimedia Commons under CC licences: they live in `seed-images/` with their author and licence in
+`seed-images/credits.json`, are copied into `uploads/` when the data is loaded, and the app shows the
+credit on each photo.
+
+Demo traveller: **+91 98765 43210** (Aarav Mehta) with two saved travellers, a private request, an
+upcoming booking and a finished Triund trip (`CMP-24410`) that can be reviewed.
 
 Outside production, OTP codes are printed in the server log **and** returned as `devCode` from
 `POST /v1/auth/otp`, so the app can be tested without SMS.
@@ -64,19 +73,46 @@ Limits: one code per 30 s and 5 per hour per number, 5 wrong tries per code, cod
 | Route | Notes |
 | --- | --- |
 | `GET /v1/categories` | |
-| `GET /v1/trips` | `?q=&category=trek,snow&maxPrice=10000&sort=recommended\|soonest\|price_low\|price_high\|rating&organiser=&limit=` |
+| `GET /v1/cities` | Pickup cities with their number of trips |
+| `GET /v1/trips` | `?q=&category=trek,snow&maxPrice=10000&from=Delhi&sort=recommended\|soonest\|price_low\|price_high\|rating&organiser=&limit=` |
 | `GET /v1/trips/:id` | Trip with organiser and upcoming departures (`seatsLeft` excludes seats others are holding) |
-| `GET /v1/organisers/:id` | Organiser with their trips |
+| `GET /v1/trips/:id/reviews` | `{ rating, reviewCount, stars: [{ stars, count }], reviews }` |
+| `GET /v1/organisers/:id` | Organiser (with rating, based in, about) and their trips |
+
+Ratings and review counts are worked out from the `reviews` table, never stored on the trip.
+
+### App content (public)
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/company` | Brand, legal name, support and grievance contacts, WhatsApp number |
+| `GET /v1/legal` | Policies in force: `[{ slug, title, summary, version, effectiveFrom }]` |
+| `GET /v1/legal/:slug` | One policy with its `sections: [{ heading, blocks }]` (a block is a paragraph or a list) |
+| `GET /v1/faqs` | Help questions: `[{ title, items: [{ id, q, a, policy? }] }]` |
+
+These live in the `settings` (key `company`), `legal_documents` and `faqs` tables. The first
+text comes from `src/db/content-data.ts` and is inserted on startup only where a table is empty,
+production included; after that, edit the rows. To change a policy, insert a new row with the same
+`slug` and the next `version` (and a future `effectiveFrom` if it should start later) rather than
+editing the old one, so the wording each traveller agreed to is kept.
+
+Text can use placeholders, filled in when served, so policies always quote the real rules:
+`{{brand}}`, `{{legalName}}`, `{{supportEmail}}`, `{{grievanceOfficer}}`, `{{grievanceEmail}}`,
+`{{holdMinutes}}`, `{{depositPercent}}`, `{{gstPercent}}`, `{{balanceDays}}`,
+`{{refund1Percent}}`/`{{refund1Days}}` (and 2, 3), `{{refund2DaysTo}}`, `{{refund3DaysTo}}`,
+`{{noRefundDays}}`, `{{examplePrice}}`, `{{exampleDeposit}}`, `{{exampleRefund}}`
+(see `templateValues` in `src/services/content.ts`).
 
 ### Me
 
 | Route | Notes |
 | --- | --- |
-| `GET /v1/me` | `{ user, saved, bookings, requests }`: everything the app needs after sign-in |
+| `GET /v1/me` | `{ user, saved, bookings, requests, travellers }`: everything the app needs after sign-in |
 | `DELETE /v1/me` | Delete the account: personal data wiped, sessions ended; refused (409) while a confirmed trip hasn't finished |
 | `PATCH /v1/me` | Any of `name, email, gender, dob (YYYY-MM-DD), city, emergencyName, emergencyPhone, whatsappOptIn` |
 | `GET /v1/me/saved`, `PUT`/`DELETE /v1/me/saved/:tripId` | Saved trips |
 | `GET`/`POST /v1/me/requests` | Private trip requests `{ organiserId, title, dates, groupSize, notes? }` |
+| `GET`/`POST /v1/me/travellers`, `PUT`/`DELETE /v1/me/travellers/:id` | Saved travellers `{ name, gender, dob, phone }` (up to 20) |
 
 ### Booking and paying
 
@@ -88,12 +124,18 @@ POST /v1/payments/:id/confirm      { payload }                      → booking 
 POST /v1/bookings/:code/payments                                    → payment for the balance (or a retry)
 POST /v1/bookings/:code/cancel                                      → booking (cancelled, refund)
 GET  /v1/bookings, GET /v1/bookings/:code
+POST /v1/bookings/:code/review     { rating: 1-5, body? }           → booking (with review)
 DELETE /v1/holds/:id                                                → give seats back early
 ```
 
 The server prices everything itself from the trip; the app never sends amounts. Each booking
 includes a `summary` with `paid`, `balance`, `balanceDueDate`, `noRefundFrom`, `refundPercentNow`
-and `refundIfCancelledNow`, so screens don't have to repeat the money rules.
+and `refundIfCancelledNow`, so screens don't have to repeat the money rules, plus `isPast` and
+`canReview` (confirmed, trip finished, not reviewed yet: one review per booking).
+
+A confirmed booking's departure shows the trip leader (name and phone) from two days before the
+start (`leaderFrom`), and the WhatsApp group link (`groupChatUrl`) once the organiser has set it,
+until the trip ends.
 
 Money rules (`src/domain/pricing.ts`): 30% deposit rounded to ₹100 per seat; balance due 7 days
 before departure (after that, full payment only); prices include 5% GST; cancellation refunds 90%
@@ -125,5 +167,6 @@ test/               API and pricing tests
   checkout signature, refunds) plus a webhook for payments that complete after the app closes.
 - SMS/WhatsApp gateway (e.g. MSG91 or Gupshup) behind `SmsProvider`.
 - Organiser and admin routes (trip editing, departures, bookings list, payouts, KYC).
-- Trip photos (uploads to object storage); trips still use illustration palettes.
+- Photo upload routes (organiser portal) and object storage; the demo photos are seed files.
+- Setting trip leaders and group chat links per departure (organiser portal); only the seed sets them now.
 - A scheduled job to cancel unpaid balances after the due date.

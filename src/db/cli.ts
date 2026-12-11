@@ -5,7 +5,7 @@
  */
 import { loadConfig } from '../config.ts';
 import { openDatabase } from './client.ts';
-import { clearDatabase, seed, seedIfEmpty } from './seed.ts';
+import { clearDatabase, copySeedImages, seed, seedContent, seedIfEmpty } from './seed.ts';
 
 const command = process.argv[2];
 const config = loadConfig();
@@ -13,14 +13,18 @@ const database = await openDatabase({ url: config.DATABASE_URL, pgliteDir: confi
 
 try {
   await database.migrate();
+  if (command !== 'reset') await seedContent(database.db);
   if (command === 'migrate') {
     console.log('Migrations applied.');
   } else if (command === 'seed') {
-    console.log((await seedIfEmpty(database.db)) ? 'Demo data loaded.' : 'Database already has data; nothing changed. Use db:reset to start over.');
+    const seeded = await seedIfEmpty(database.db);
+    if (seeded) copySeedImages(config.uploadsDir);
+    console.log(seeded ? 'Demo data loaded.' : 'Database already has data; nothing changed. Use db:reset to start over.');
   } else if (command === 'reset') {
     if (config.isProd) throw new Error('db:reset is disabled in production.');
     await clearDatabase(database.db);
     await seed(database.db);
+    copySeedImages(config.uploadsDir);
     console.log('Database wiped and demo data loaded.');
   } else {
     throw new Error(`Unknown command "${command}". Use migrate, seed or reset.`);
