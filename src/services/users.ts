@@ -1,0 +1,132 @@
+import { and, desc, eq, isNull, sql } from 'drizzle-orm';
+import type { AppContext } from '../context.ts';
+import { bookings, departures, otpChallenges, savedTrips, sessions, trips, users, type Gender } from '../db/schema.ts';
+import { clock, todayIso } from '../lib/clock.ts';
+import { ApiError, conflict, notFound } from '../lib/errors.ts';
+
+type UserRow = typeof users.$inferSelect;
+
+export function toUserDto(user: UserRow) {
+  return {
+    id: user.id,
+    phone: user.phone,
+    name: user.name,
+    email: user.email,
+    gender: user.gender,
+    /** "YYYY-MM-DD" */
+    dob: user.dob,
+    city: user.city,
+    emergencyName: user.emergencyName,
+    emergencyPhone: user.emergencyPhone,
+    whatsappOptIn: user.whatsappOptIn,
+    /** False until the "Your details" step is done; apps send the traveller there. */
+    profileComplete: Boolean(user.name && user.email && user.gender && user.dob && user.city && user.emergencyName && user.emergencyPhone),
+  };
+}
+
+export type UserDto = ReturnType<typeof toUserDto>;
+
+export async function getUser(ctx: AppContext, userId: string) {
+  const [user] = await ctx.db.select().from(users).where(eq(users.id, userId)).limit(1);
+  if (!user) throw notFound('Your account');
+  return user;
+}
+
+export type ProfileUpdate = Partial<{
+  name: string;
+  email: string;
+  gender: Gender;
+  dob: string;
+  city: string;
+  emergencyName: string;
+  emergencyPhone: string;
+  whatsappOptIn: boolean;
+}>;
+
+export async function updateProfile(ctx: AppContext, userId: string, update: ProfileUpdate) {
+  if (update.emergencyPhone) {
+    const [own] = await ctx.db.select({ phone: users.phone }).from(users).where(eq(users.id, userId)).limit(1);
+    if (own?.phone === update.emergencyPhone) {
+      // Same shape as a validation error, so the app can show it next to the field.
+      throw new ApiError(400, 'invalid_input', 'Your emergency contact needs a different number from your own.', {
+        emergencyPhone: ['Use someone else’s number, not your own.'],
+      });
+    }
+  }
+  const [user] = await ctx.db
+    .update(users)
+    .set({ ...update, updatedAt: clock.now() })
+    .where(eq(users.id, userId))
+    .returning();
+  if (!user) throw notFound('Your account');
+  return toUserDto(user);
+}
+
+export async function savedTripIds(ctx: AppContext, userId: string) {
+  const rows = await ctx.db
+    .select({ tripId: savedTrips.tripId })
+    .from(savedTrips)
+    .where(eq(savedTrips.userId, userId))
+    .orderBy(desc(savedTrips.createdAt));
+  return rows.map((row) => row.tripId);
+}
+
+export async function saveTrip(ctx: AppContext, userId: string, tripId: string) {
+  const [trip] = await ctx.db.select({ id: trips.id }).from(trips).where(eq(trips.id, tripId)).limit(1);
+  if (!trip) throw notFound('That trip');
+  await ctx.db.insert(savedTrips).values({ userId, tripId, createdAt: clock.now() }).onConflictDoNothing();
+}
+
+export async function unsaveTrip(ctx: AppContext, userId: string, tripId: string) {
+  await ctx.db.delete(savedTrips).where(and(eq(savedTrips.userId, userId), eq(savedTrips.tripId, tripId)));
+}
+
+/**
+ * Deletes the traveller's personal data and signs them out everywhere. Booking and payment
+ * records stay (tax law requires them) but no longer point to a person. Refused while a
+ * confirmed trip hasn't finished, since the organiser still needs the traveller's details.
+ */
+export async function deleteAccount(ctx: AppContext, userId: string) {
+  await ctx.db.transaction(async (tx) => {
+    const [user] = await tx.select().from(users).where(eq(users.id, userId)).for('update');
+    if (!user) throw notFound('Your account');
+
+    const [active] = await tx
+      .select({ id: bookings.id })
+      .from(bookings)
+      .innerJoin(departures, eq(departures.id, bookings.departureId))
+      .innerJoin(trips, eq(trips.id, bookings.tripId))
+      .where(
+        and(
+          eq(bookings.userId, userId),
+          eq(bookings.status, 'confirmed'),
+          sql`${departures.startDate} + (${trips.days} - 1) >= ${todayIso()}::date`,
+        ),
+      )
+      .limit(1);
+    if (active) {
+      throw conflict('has_upcoming_trips', 'Please cancel or finish your upcoming trips before deleting your account.');
+    }
+
+    const now = clock.now();
+    await tx.delete(savedTrips).where(eq(savedTrips.userId, userId));
+    await tx.delete(otpChallenges).where(eq(otpChallenges.phone, user.phone));
+    await tx.update(sessions).set({ revokedAt: now }).where(and(eq(sessions.userId, userId), isNull(sessions.revokedAt)));
+    await tx
+      .update(users)
+      .set({
+        // The number becomes free to sign up again as a new account.
+        phone: `deleted:${user.id}`,
+        name: null,
+        email: null,
+        gender: null,
+        dob: null,
+        city: null,
+        emergencyName: null,
+        emergencyPhone: null,
+        whatsappOptIn: false,
+        updatedAt: now,
+      })
+      .where(eq(users.id, userId));
+  });
+}

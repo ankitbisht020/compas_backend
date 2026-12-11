@@ -1,0 +1,482 @@
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import type { AppContext } from '../context.ts';
+import { nextval, type Tx } from '../db/client.ts';
+import {
+  bookingCodeSeq,
+  bookingTravellers,
+  bookings,
+  departures,
+  organisers,
+  payments,
+  seatHolds,
+  trips,
+  type Gender,
+} from '../db/schema.ts';
+import {
+  HOLD_SECONDS,
+  addDaysIso,
+  balanceDueDate,
+  depositAllowed,
+  noRefundFrom,
+  quote,
+  refundAmount,
+  refundTierOn,
+  type PayMode,
+} from '../domain/pricing.ts';
+import { clock, secondsFromNow, todayIso } from '../lib/clock.ts';
+import { ApiError, badRequest, conflict, notFound } from '../lib/errors.ts';
+import { seatsLeft } from './catalog.ts';
+
+type BookingRow = typeof bookings.$inferSelect;
+type PaymentRow = typeof payments.$inferSelect;
+
+export type TravellerInput = { name: string; age: number; gender: Gender; phone: string; isYou?: boolean };
+
+const IST_DATE = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/* ───────────────────────────── Reading ───────────────────────────── */
+
+async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
+  if (rows.length === 0) return [];
+  const ids = rows.map((b) => b.id);
+  const [tripRows, depRows, travellerRows, paymentRows] = await Promise.all([
+    ctx.db
+      .select({ trip: trips, organiser: organisers })
+      .from(trips)
+      .innerJoin(organisers, eq(organisers.id, trips.organiserId))
+      .where(inArray(trips.id, [...new Set(rows.map((b) => b.tripId))])),
+    ctx.db.select().from(departures).where(inArray(departures.id, [...new Set(rows.map((b) => b.departureId))])),
+    ctx.db.select().from(bookingTravellers).where(inArray(bookingTravellers.bookingId, ids)).orderBy(asc(bookingTravellers.position)),
+    ctx.db
+      .select()
+      .from(payments)
+      .where(and(inArray(payments.bookingId, ids), inArray(payments.status, ['paid', 'refunded'])))
+      .orderBy(asc(payments.paidAt)),
+  ]);
+  const tripById = new Map(tripRows.map((r) => [r.trip.id, r]));
+  const depById = new Map(depRows.map((d) => [d.id, d]));
+  const today = todayIso();
+
+  return rows.map((b) => {
+    const { trip, organiser } = tripById.get(b.tripId)!;
+    const dep = depById.get(b.departureId)!;
+    const paid = paymentRows.filter((p) => p.bookingId === b.id);
+    const paidTotal = paid.reduce((sum, p) => sum + p.amount, 0);
+    const start = dep.startDate;
+    const end = addDaysIso(start, trip.days - 1);
+    const tier = refundTierOn(start, today);
+    return {
+      id: b.id,
+      status: b.status,
+      tripId: b.tripId,
+      departureId: b.departureId,
+      seats: b.seats,
+      pricePerSeat: b.pricePerSeat,
+      total: b.total,
+      payMode: b.payMode,
+      refund: b.refundAmount ?? undefined,
+      cancelledBy: b.cancelledBy ?? undefined,
+      travellers: travellerRows
+        .filter((t) => t.bookingId === b.id)
+        .map((t) => ({ name: t.name, age: t.age, gender: t.gender, phone: t.phone, isYou: t.isYou })),
+      payments: paid.map((p) => ({
+        id: p.id,
+        kind: p.kind,
+        amount: p.amount,
+        method: p.method,
+        /** "YYYY-MM-DD" in India */
+        date: IST_DATE.format(p.paidAt ?? p.createdAt),
+      })),
+      trip: {
+        id: trip.id,
+        title: trip.title,
+        destination: trip.destination,
+        days: trip.days,
+        palette: trip.palette,
+        pickupCity: trip.pickupCity,
+        pickupPoint: trip.pickupPoint,
+        pickupTime: trip.pickupTime,
+        organiser: { id: organiser.id, name: organiser.name, initials: organiser.initials },
+      },
+      departure: { id: dep.id, start, end },
+      summary: {
+        paid: paidTotal,
+        balance: b.status === 'confirmed' ? Math.max(b.total - paidTotal, 0) : 0,
+        balanceDueDate: balanceDueDate(start),
+        noRefundFrom: noRefundFrom(start),
+        refundPercentNow: tier.percent,
+        refundIfCancelledNow: refundAmount(paidTotal, tier.percent),
+        isPast: end < today,
+      },
+    };
+  });
+}
+
+export type BookingDto = Awaited<ReturnType<typeof loadBookingDtos>>[number];
+
+export async function listMyBookings(ctx: AppContext, userId: string) {
+  const rows = await ctx.db
+    .select()
+    .from(bookings)
+    .where(and(eq(bookings.userId, userId), inArray(bookings.status, ['confirmed', 'cancelled'])))
+    .orderBy(desc(bookings.createdAt));
+  return loadBookingDtos(ctx, rows);
+}
+
+async function ownBookingRow(ctx: AppContext, userId: string, code: string) {
+  const [row] = await ctx.db
+    .select()
+    .from(bookings)
+    .where(and(eq(bookings.id, code), eq(bookings.userId, userId)))
+    .limit(1);
+  if (!row) throw notFound('That booking');
+  return row;
+}
+
+export async function getMyBooking(ctx: AppContext, userId: string, code: string) {
+  const row = await ownBookingRow(ctx, userId, code);
+  const [dto] = await loadBookingDtos(ctx, [row]);
+  return dto!;
+}
+
+/* ───────────────────────────── Seat holds ───────────────────────────── */
+
+/** Locks the departure row so seat counts can't change under us until the transaction ends. */
+async function lockDeparture(tx: Tx, departureId: string) {
+  const [row] = await tx
+    .select({ departure: departures, trip: trips })
+    .from(departures)
+    .innerJoin(trips, eq(trips.id, departures.tripId))
+    .where(eq(departures.id, departureId))
+    .for('update', { of: departures });
+  if (!row) throw notFound('That departure');
+  return row;
+}
+
+function assertBookable(departure: typeof departures.$inferSelect, trip: typeof trips.$inferSelect) {
+  if (trip.status !== 'published' || departure.status !== 'open') {
+    throw conflict('departure_closed', 'This departure is no longer taking bookings.');
+  }
+  if (departure.startDate <= todayIso()) {
+    throw conflict('departure_started', 'This departure has already left. Please pick another date.');
+  }
+}
+
+export async function createHold(ctx: AppContext, userId: string, input: { departureId: string; seats: number }) {
+  return ctx.db.transaction(async (tx) => {
+    const { departure, trip } = await lockDeparture(tx, input.departureId);
+    assertBookable(departure, trip);
+
+    // One live hold per traveller per departure: changing the seat count replaces it.
+    await tx
+      .update(seatHolds)
+      .set({ releasedAt: clock.now() })
+      .where(
+        and(
+          eq(seatHolds.userId, userId),
+          eq(seatHolds.departureId, departure.id),
+          isNull(seatHolds.releasedAt),
+        ),
+      );
+
+    const left = (await seatsLeft(tx, [departure.id])).get(departure.id) ?? 0;
+    if (input.seats > left) {
+      throw conflict(
+        'not_enough_seats',
+        left === 0 ? 'This departure just sold out.' : `Only ${left} ${left === 1 ? 'seat is' : 'seats are'} left on this departure.`,
+      );
+    }
+    const [hold] = await tx
+      .insert(seatHolds)
+      .values({
+        departureId: departure.id,
+        userId,
+        seats: input.seats,
+        expiresAt: secondsFromNow(HOLD_SECONDS),
+        createdAt: clock.now(),
+      })
+      .returning();
+    return {
+      id: hold!.id,
+      departureId: hold!.departureId,
+      seats: hold!.seats,
+      expiresAt: hold!.expiresAt.toISOString(),
+      seatsLeft: left - input.seats,
+    };
+  });
+}
+
+export async function releaseHold(ctx: AppContext, userId: string, holdId: string) {
+  await ctx.db
+    .update(seatHolds)
+    .set({ releasedAt: clock.now() })
+    .where(and(eq(seatHolds.id, holdId), eq(seatHolds.userId, userId), isNull(seatHolds.releasedAt)));
+}
+
+/* ───────────────────────────── Booking and paying ───────────────────────────── */
+
+export async function createBooking(
+  ctx: AppContext,
+  userId: string,
+  input: { holdId: string; payMode: PayMode; travellers: TravellerInput[] },
+) {
+  const code = await ctx.db.transaction(async (tx) => {
+    const [hold] = await tx
+      .select()
+      .from(seatHolds)
+      .where(and(eq(seatHolds.id, input.holdId), eq(seatHolds.userId, userId)))
+      .limit(1);
+    if (!hold) throw notFound('That seat hold');
+    if (hold.releasedAt || hold.expiresAt <= clock.now()) {
+      throw conflict('hold_expired', 'Your seats were released after 10 minutes. Please start again.');
+    }
+    const { departure, trip } = await lockDeparture(tx, hold.departureId);
+    assertBookable(departure, trip);
+
+    if (input.travellers.length !== hold.seats) {
+      throw badRequest(`Add details for all ${hold.seats} travellers.`);
+    }
+    if (input.travellers.filter((t) => t.isYou).length > 1) {
+      throw badRequest('Only one traveller can be you.');
+    }
+    if (input.payMode === 'deposit' && !depositAllowed(departure.startDate, todayIso())) {
+      throw conflict('full_payment_required', 'This trip leaves within 7 days, so the full amount is due now.');
+    }
+
+    // A retry for the same hold replaces the earlier unpaid attempt.
+    const stale = await tx
+      .update(bookings)
+      .set({ status: 'expired' })
+      .where(and(eq(bookings.holdId, hold.id), eq(bookings.status, 'pending_payment')))
+      .returning({ id: bookings.id });
+    if (stale.length > 0) {
+      await tx
+        .update(payments)
+        .set({ status: 'failed' })
+        .where(and(inArray(payments.bookingId, stale.map((s) => s.id)), eq(payments.status, 'created')));
+    }
+
+    const id = `CMP-${await nextval(tx, bookingCodeSeq)}`;
+    const amounts = quote(trip.price, hold.seats, input.payMode);
+    await tx.insert(bookings).values({
+      id,
+      userId,
+      tripId: trip.id,
+      departureId: departure.id,
+      holdId: hold.id,
+      seats: hold.seats,
+      pricePerSeat: trip.price,
+      total: amounts.total,
+      payMode: input.payMode,
+      status: 'pending_payment',
+      createdAt: clock.now(),
+    });
+    await tx.insert(bookingTravellers).values(
+      input.travellers.map((t, position) => ({
+        bookingId: id,
+        position,
+        name: t.name,
+        age: t.age,
+        gender: t.gender,
+        phone: t.phone,
+        isYou: Boolean(t.isYou),
+      })),
+    );
+    return id;
+  });
+
+  const payment = await startPayment(ctx, userId, code);
+  return { booking: await getMyBooking(ctx, userId, code), payment };
+}
+
+/** Amount due now on a booking, and what kind of payment that is. */
+function amountDue(booking: BookingRow, paidSoFar: number) {
+  if (booking.status === 'pending_payment') {
+    const { payNow } = quote(booking.pricePerSeat, booking.seats, booking.payMode);
+    return { kind: booking.payMode, amount: payNow };
+  }
+  if (booking.status === 'confirmed') {
+    return { kind: 'balance' as const, amount: Math.max(booking.total - paidSoFar, 0) };
+  }
+  return null;
+}
+
+async function paidSoFar(db: AppContext['db'] | Tx, bookingId: string) {
+  const [row] = await db
+    .select({ total: sql<number>`coalesce(sum(${payments.amount}), 0)::int` })
+    .from(payments)
+    .where(and(eq(payments.bookingId, bookingId), eq(payments.status, 'paid')));
+  return row?.total ?? 0;
+}
+
+/**
+ * Opens a payment order for whatever is due: the deposit or full amount on a new booking,
+ * or the balance on a confirmed one. The app passes the order to the gateway's checkout.
+ */
+export async function startPayment(ctx: AppContext, userId: string, code: string) {
+  const booking = await ownBookingRow(ctx, userId, code);
+  const due = amountDue(booking, await paidSoFar(ctx.db, booking.id));
+  if (!due) throw conflict('booking_closed', 'This booking is no longer active.');
+  if (due.amount === 0) throw conflict('nothing_due', 'This booking is fully paid.');
+  if (booking.status === 'confirmed') {
+    const [dep] = await ctx.db.select().from(departures).where(eq(departures.id, booking.departureId)).limit(1);
+    if (dep && dep.startDate <= todayIso()) {
+      throw conflict('departure_started', 'This trip has already started; please pay the organiser directly.');
+    }
+  }
+
+  const order = await ctx.payments.createOrder({ amount: due.amount, receipt: booking.id });
+  // Only the newest order for a booking can be paid.
+  await ctx.db
+    .update(payments)
+    .set({ status: 'failed' })
+    .where(and(eq(payments.bookingId, booking.id), eq(payments.status, 'created')));
+  const [payment] = await ctx.db
+    .insert(payments)
+    .values({
+      bookingId: booking.id,
+      kind: due.kind,
+      amount: due.amount,
+      provider: ctx.payments.name,
+      providerOrderId: order.orderId,
+      createdAt: clock.now(),
+    })
+    .returning();
+  return {
+    id: payment!.id,
+    kind: payment!.kind,
+    amount: payment!.amount,
+    provider: payment!.provider,
+    orderId: payment!.providerOrderId,
+  };
+}
+
+/**
+ * Called after the gateway's checkout succeeds. Verifies the payment, then confirms the
+ * booking (turning the hold into taken seats) or records the balance.
+ */
+export async function confirmPayment(ctx: AppContext, userId: string, paymentId: string, payload: unknown) {
+  const [row] = await ctx.db
+    .select({ payment: payments, booking: bookings })
+    .from(payments)
+    .innerJoin(bookings, eq(bookings.id, payments.bookingId))
+    .where(and(eq(payments.id, paymentId), eq(bookings.userId, userId)))
+    .limit(1);
+  if (!row) throw notFound('That payment');
+  if (row.payment.status === 'paid') return getMyBooking(ctx, userId, row.booking.id);
+  if (row.payment.status !== 'created') {
+    throw conflict('payment_closed', 'This payment link has expired. Please try paying again.');
+  }
+
+  const result = await ctx.payments.verify({
+    orderId: row.payment.providerOrderId,
+    amount: row.payment.amount,
+    payload,
+  });
+  if (!result.ok) {
+    await ctx.db.update(payments).set({ status: 'failed' }).where(eq(payments.id, paymentId));
+    throw new ApiError(402, 'payment_failed', "The payment didn't go through, and you haven't been charged. Please try again.");
+  }
+
+  const outcome = await ctx.db.transaction(async (tx) => {
+    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, row.booking.id)).for('update');
+    const [payment] = await tx.select().from(payments).where(eq(payments.id, paymentId)).for('update');
+    if (!booking || !payment) throw notFound('That payment');
+    if (payment.status === 'paid') return 'ok' as const;
+
+    await tx
+      .update(payments)
+      .set({ status: 'paid', providerPaymentId: result.paymentId, method: result.method, paidAt: clock.now() })
+      .where(eq(payments.id, payment.id));
+
+    if (booking.status !== 'pending_payment') return 'ok' as const; // Balance payment.
+
+    const { departure } = await lockDeparture(tx, booking.departureId);
+    const [hold] = booking.holdId
+      ? await tx.select().from(seatHolds).where(eq(seatHolds.id, booking.holdId)).limit(1)
+      : [];
+    const holdLive = hold && !hold.releasedAt && hold.expiresAt > clock.now();
+    // The hold covers our seats; if it lapsed while paying, they must still be free.
+    const free = holdLive ? booking.seats : ((await seatsLeft(tx, [departure.id])).get(departure.id) ?? 0);
+
+    if (departure.status !== 'open' || free < booking.seats) {
+      await tx.update(bookings).set({ status: 'expired' }).where(eq(bookings.id, booking.id));
+      return { refund: payment } as const;
+    }
+    if (hold && !hold.releasedAt) {
+      await tx.update(seatHolds).set({ releasedAt: clock.now() }).where(eq(seatHolds.id, hold.id));
+    }
+    await tx
+      .update(departures)
+      .set({ seatsTaken: sql`${departures.seatsTaken} + ${booking.seats}` })
+      .where(eq(departures.id, departure.id));
+    await tx
+      .update(bookings)
+      .set({ status: 'confirmed', confirmedAt: clock.now() })
+      .where(eq(bookings.id, booking.id));
+    return 'ok' as const;
+  });
+
+  if (outcome !== 'ok') {
+    await refundPayments(ctx, [{ ...outcome.refund, providerPaymentId: result.paymentId }], outcome.refund.amount);
+    throw conflict(
+      'seats_gone',
+      `Sorry, the seats sold out while you were paying. Your ₹${outcome.refund.amount} will be refunded in 5–7 working days.`,
+    );
+  }
+  return getMyBooking(ctx, userId, row.booking.id);
+}
+
+/** Refunds `amount` across paid payments, newest first (gateways refund per payment). */
+async function refundPayments(ctx: AppContext, paid: PaymentRow[], amount: number) {
+  let remaining = amount;
+  for (const payment of [...paid].sort((a, b) => (b.paidAt?.getTime() ?? 0) - (a.paidAt?.getTime() ?? 0))) {
+    if (remaining <= 0) break;
+    if (!payment.providerPaymentId) continue;
+    const part = Math.min(remaining, payment.amount);
+    try {
+      await ctx.payments.refund({ paymentId: payment.providerPaymentId, amount: part });
+      await ctx.db.update(payments).set({ status: 'refunded' }).where(eq(payments.id, payment.id));
+    } catch (err) {
+      // The booking is already cancelled; finance retries failed refunds from the log.
+      ctx.log.error({ err, paymentId: payment.id, amount: part }, 'Refund failed');
+    }
+    remaining -= part;
+  }
+}
+
+export async function cancelBooking(ctx: AppContext, userId: string, code: string) {
+  const { refund, paid } = await ctx.db.transaction(async (tx) => {
+    const [booking] = await tx
+      .select()
+      .from(bookings)
+      .where(and(eq(bookings.id, code), eq(bookings.userId, userId)))
+      .for('update');
+    if (!booking) throw notFound('That booking');
+    if (booking.status !== 'confirmed') throw conflict('booking_closed', 'This booking is already cancelled.');
+
+    const { departure } = await lockDeparture(tx, booking.departureId);
+    if (departure.startDate <= todayIso()) {
+      throw conflict('departure_started', 'This trip has already started, so it can no longer be cancelled here.');
+    }
+    const paidRows = await tx
+      .select()
+      .from(payments)
+      .where(and(eq(payments.bookingId, booking.id), eq(payments.status, 'paid')));
+    const paidTotal = paidRows.reduce((sum, p) => sum + p.amount, 0);
+    const amount = refundAmount(paidTotal, refundTierOn(departure.startDate, todayIso()).percent);
+
+    await tx
+      .update(bookings)
+      .set({ status: 'cancelled', cancelledBy: 'traveller', cancelledAt: clock.now(), refundAmount: amount })
+      .where(eq(bookings.id, booking.id));
+    await tx
+      .update(departures)
+      .set({ seatsTaken: sql`greatest(${departures.seatsTaken} - ${booking.seats}, 0)` })
+      .where(eq(departures.id, departure.id));
+    return { refund: amount, paid: paidRows };
+  });
+
+  if (refund > 0) await refundPayments(ctx, paid, refund);
+  return getMyBooking(ctx, userId, code);
+}
