@@ -5,7 +5,10 @@
  * - Prices include 5% GST.
  * - Refund tiers: 90% until 30 days out, 70% until 15 days out, 25% until 7 days out, then 0%.
  *   The tier is applied to the amount paid so far. If the organiser cancels, 100% back.
+ *   Organisers a Compass admin has allowed may set their own tiers per trip (RefundRules);
+ *   a booking keeps the rules that applied when it was made.
  */
+import type { RefundRules } from '../db/schema.ts';
 
 export const DEPOSIT_RATE = 0.3;
 export const GST_RATE = 0.05;
@@ -53,22 +56,55 @@ export const REFUND_SCHEDULE = [
   { percent: 25, daysBefore: BALANCE_DAYS_BEFORE },
 ] as const;
 
-export function refundTiers(departureIso: string): RefundTier[] {
+/** The rules every trip uses unless its organiser may and did set others. */
+export const STANDARD_REFUND_RULES: RefundRules = {
+  refundable: true,
+  tiers: REFUND_SCHEDULE.map(({ daysBefore, percent }) => ({ daysBefore, percent })),
+};
+
+/** Starting points in the trip editor. "Moderate" is the standard. */
+export const REFUND_PRESETS: Record<'flexible' | 'moderate' | 'strict', RefundRules> = {
+  flexible: { refundable: true, tiers: [{ daysBefore: 15, percent: 100 }, { daysBefore: 7, percent: 75 }, { daysBefore: 3, percent: 50 }] },
+  moderate: STANDARD_REFUND_RULES,
+  strict: { refundable: true, tiers: [{ daysBefore: 30, percent: 50 }, { daysBefore: 15, percent: 25 }] },
+};
+
+export const MAX_REFUND_TIERS = 4;
+
+/** Why a set of rules isn't allowed, or null when it's fine. */
+export function refundRulesProblem(rules: RefundRules): string | null {
+  if (!rules.refundable) return rules.tiers.length === 0 ? null : 'A non-refundable trip has no refund tiers.';
+  if (rules.tiers.length === 0) return 'Add at least one refund rule, or make the trip non-refundable.';
+  if (rules.tiers.length > MAX_REFUND_TIERS) return `Use at most ${MAX_REFUND_TIERS} refund rules.`;
+  for (let i = 0; i < rules.tiers.length; i++) {
+    const { daysBefore, percent } = rules.tiers[i]!;
+    if (!Number.isInteger(daysBefore) || daysBefore < 1 || daysBefore > 180) return 'Days must be between 1 and 180.';
+    if (!Number.isInteger(percent) || percent < 1 || percent > 100) return 'Refunds must be between 1% and 100%.';
+    const prev = rules.tiers[i - 1];
+    if (prev && daysBefore >= prev.daysBefore) return 'Each rule must be for fewer days than the one above it.';
+    if (prev && percent > prev.percent) return 'A later rule can’t refund more than an earlier one.';
+  }
+  return null;
+}
+
+export function refundTiers(departureIso: string, rules: RefundRules = STANDARD_REFUND_RULES): RefundTier[] {
+  const steps = rules.refundable ? rules.tiers : [];
   return [
-    ...REFUND_SCHEDULE.map((step) => ({ percent: step.percent, until: addDaysIso(departureIso, -step.daysBefore) })),
+    ...steps.map((step) => ({ percent: step.percent, until: addDaysIso(departureIso, -step.daysBefore) })),
     { percent: 0, until: null },
   ];
 }
 
 /** The tier that applies if the traveller cancels on `todayIso`. */
-export function refundTierOn(departureIso: string, todayIso: string): RefundTier {
-  const tiers = refundTiers(departureIso);
+export function refundTierOn(departureIso: string, todayIso: string, rules?: RefundRules): RefundTier {
+  const tiers = refundTiers(departureIso, rules);
   return tiers.find((tier) => tier.until !== null && todayIso <= tier.until) ?? tiers[tiers.length - 1]!;
 }
 
-/** First day with no refund. */
-export function noRefundFrom(departureIso: string) {
-  return addDaysIso(balanceDueDate(departureIso), 1);
+/** First day with no refund; null when the trip is non-refundable. */
+export function noRefundFrom(departureIso: string, rules: RefundRules = STANDARD_REFUND_RULES) {
+  const last = rules.refundable ? rules.tiers.at(-1) : undefined;
+  return last ? addDaysIso(departureIso, -last.daysBefore + 1) : null;
 }
 
 export function refundAmount(paid: number, percent: number) {

@@ -16,6 +16,7 @@ import {
 } from '../db/schema.ts';
 import {
   HOLD_SECONDS,
+  STANDARD_REFUND_RULES,
   addDaysIso,
   balanceDueDate,
   depositAllowed,
@@ -69,7 +70,8 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
     const paidTotal = paid.reduce((sum, p) => sum + p.amount, 0);
     const start = dep.startDate;
     const end = addDaysIso(start, trip.days - 1);
-    const tier = refundTierOn(start, today);
+    const rules = b.refundRules ?? STANDARD_REFUND_RULES;
+    const tier = refundTierOn(start, today, rules);
     const confirmed = b.status === 'confirmed';
     const isPast = end < today;
     // The organiser names the leader any time; travellers see them 48 hours before departure.
@@ -122,11 +124,13 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
         groupChatUrl: confirmed && !isPast ? (dep.groupChatUrl ?? undefined) : undefined,
       },
       review: review ? toReviewDto(review) : undefined,
+      /** The refund rules this booking follows (the trip's when it was booked). */
+      cancellation: rules,
       summary: {
         paid: paidTotal,
         balance: b.status === 'confirmed' ? Math.max(b.total - paidTotal, 0) : 0,
         balanceDueDate: balanceDueDate(start),
-        noRefundFrom: noRefundFrom(start),
+        noRefundFrom: noRefundFrom(start, rules),
         refundPercentNow: tier.percent,
         refundIfCancelledNow: refundAmount(paidTotal, tier.percent),
         isPast,
@@ -178,11 +182,14 @@ async function lockDeparture(tx: Tx, departureId: string) {
 }
 
 function assertBookable(departure: typeof departures.$inferSelect, trip: typeof trips.$inferSelect) {
-  if (trip.status !== 'published' || departure.status !== 'open') {
+  if (trip.status !== 'published' || departure.status !== 'open' || !departure.published) {
     throw conflict('departure_closed', 'This departure is no longer taking bookings.');
   }
   if (departure.startDate <= todayIso()) {
     throw conflict('departure_started', 'This departure has already left. Please pick another date.');
+  }
+  if (addDaysIso(departure.startDate, -departure.bookingsCloseDays) <= todayIso()) {
+    throw conflict('bookings_closed', 'Bookings for this departure have closed. Please pick another date.');
   }
 }
 
@@ -281,7 +288,7 @@ export async function createBooking(
     }
 
     const id = `CMP-${await nextval(tx, bookingCodeSeq)}`;
-    const amounts = quote(trip.price, hold.seats, input.payMode);
+    const amounts = quote(departure.price, hold.seats, input.payMode);
     await tx.insert(bookings).values({
       id,
       userId,
@@ -289,9 +296,10 @@ export async function createBooking(
       departureId: departure.id,
       holdId: hold.id,
       seats: hold.seats,
-      pricePerSeat: trip.price,
+      pricePerSeat: departure.price,
       total: amounts.total,
       payMode: input.payMode,
+      refundRules: trip.refundRules,
       status: 'pending_payment',
       createdAt: clock.now(),
     });
@@ -488,7 +496,8 @@ export async function cancelBooking(ctx: AppContext, userId: string, code: strin
       .from(payments)
       .where(and(eq(payments.bookingId, booking.id), eq(payments.status, 'paid')));
     const paidTotal = paidRows.reduce((sum, p) => sum + p.amount, 0);
-    const amount = refundAmount(paidTotal, refundTierOn(departure.startDate, todayIso()).percent);
+    const rules = booking.refundRules ?? STANDARD_REFUND_RULES;
+    const amount = refundAmount(paidTotal, refundTierOn(departure.startDate, todayIso(), rules).percent);
 
     await tx
       .update(bookings)

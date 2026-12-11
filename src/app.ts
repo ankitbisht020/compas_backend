@@ -8,6 +8,7 @@ import { authRoutes } from './routes/auth.ts';
 import { bookingRoutes } from './routes/bookings.ts';
 import { catalogRoutes } from './routes/catalog.ts';
 import { contentRoutes } from './routes/content.ts';
+import { partnerRoutes } from './routes/partner.ts';
 import { meRoutes } from './routes/me.ts';
 
 export function createApp(ctx: AppContext) {
@@ -52,6 +53,7 @@ export function createApp(ctx: AppContext) {
 
   app.use('/v1/auth', authRoutes(ctx));
   app.use('/v1/me', meRoutes(ctx));
+  app.use('/v1/partner', partnerRoutes(ctx));
   app.use('/v1', catalogRoutes(ctx));
   app.use('/v1', contentRoutes(ctx));
   app.use('/v1', bookingRoutes(ctx));

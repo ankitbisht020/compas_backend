@@ -21,6 +21,7 @@ import {
 } from './schema.ts';
 import { COMPANY_SEED, FAQ_SEED, LEGAL_SEED, POLICIES_EFFECTIVE_FROM } from './content-data.ts';
 import { SEED_ORGANISERS, SEED_REVIEWS, SEED_TRIPS } from './seed-data.ts';
+import { seedPartnerDemo } from './seed-partner.ts';
 
 /** Demo trip photos and their credits, kept in the repository (backend/seed-images). */
 const SEED_IMAGES = fileURLToPath(new URL('../../seed-images/', import.meta.url));
@@ -46,7 +47,7 @@ export async function clearDatabase(db: Db) {
   await db.execute(sql`
     truncate table reviews, payments, booking_travellers, bookings, seat_holds, saved_trips,
       saved_travellers, sessions, otp_challenges, private_requests, users, trip_photos, departures,
-      trips, organisers, faqs, legal_documents, settings cascade
+      trips, organiser_members, organisers, faqs, legal_documents, settings cascade
   `);
 }
 
@@ -96,13 +97,17 @@ export async function seed(db: Db) {
           tripId: trip.id,
           startDate: d.start,
           capacity: trip.maxGroup,
+          price: trip.price,
+          // Most organisers need about 40% of the seats filled to run a departure.
+          minGroup: Math.ceil(trip.maxGroup * 0.4),
+          bookingsCloseDays: 1,
           seatsTaken: trip.maxGroup - d.seatsLeft,
           leaderName: d.leader?.name,
           leaderPhone: d.leader?.phone,
         })),
       ),
       // A Triund weekend that has already happened, for the demo traveller's past trip.
-      { id: 'tr-1121', tripId: 'triund', startDate: '2026-11-21', capacity: 24, seatsTaken: 21, leaderName: 'Tenzin Norbu', leaderPhone: '9418076543' },
+      { id: 'tr-1121', tripId: 'triund', startDate: '2026-11-21', capacity: 24, price: 4999, seatsTaken: 21, leaderName: 'Tenzin Norbu', leaderPhone: '9418076543' },
     ]);
 
     // Files are named "<trip id>-<n>.jpg"; the first one is the cover.
@@ -251,6 +256,8 @@ export async function seed(db: Db) {
       status: 'quote',
       quotePerPerson: 14500,
     });
+
+    await seedPartnerDemo(tx);
   });
 }
 

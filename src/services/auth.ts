@@ -104,7 +104,7 @@ export async function verifyOtp(ctx: AppContext, phone: string, code: string) {
     .values({ phone })
     .onConflictDoUpdate({ target: users.phone, set: { updatedAt: now } })
     .returning();
-  const dto = toUserDto(user!);
+  const dto = toUserDto(ctx, user!);
   const tokens = await issueTokens(ctx, user!.id);
   return { isNew: !dto.profileComplete, user: dto, ...tokens };
 }
