@@ -1,4 +1,6 @@
+import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { legalDocuments } from '../src/db/schema.ts';
 import { DEMO_PHONE } from '../src/db/seed.ts';
 import { advanceMinutes, setNow, setup } from './helpers.ts';
 
@@ -20,13 +22,13 @@ async function seatsLeft(tripId: string, departureId: string) {
 describe('catalogue', () => {
   it('lists published trips with upcoming departures and organisers', async () => {
     const res = await t.api.get('/v1/trips').expect(200);
-    expect(res.body.trips).toHaveLength(7);
+    expect(res.body.trips).toHaveLength(12);
     const kasol = res.body.trips.find((trip: { id: string }) => trip.id === 'kasol-kheerganga');
     expect(kasol.organiser.name).toBe('Parvati Trails');
     expect(kasol.departures).toEqual([
-      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6 },
-      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11 },
-      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0 },
+      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, price: 7999 },
+      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, price: 7999 },
+      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, price: 7999 },
     ]);
   });
 
@@ -35,15 +37,59 @@ describe('catalogue', () => {
     expect(search.body.trips.map((x: { id: string }) => x.id)).toEqual(['kasol-kheerganga']);
 
     const women = await t.api.get('/v1/trips?category=women').expect(200);
-    expect(women.body.trips.map((x: { id: string }) => x.id)).toEqual(['rishikesh-women']);
+    expect(women.body.trips.map((x: { id: string }) => x.id).sort()).toEqual(['gokarna-women', 'rishikesh-women']);
 
     const cheap = await t.api.get('/v1/trips?maxPrice=6000&sort=price_low').expect(200);
-    expect(cheap.body.trips.map((x: { price: number }) => x.price)).toEqual([4999, 5499]);
+    expect(cheap.body.trips.map((x: { price: number }) => x.price)).toEqual([1899, 4999, 5299, 5499, 5999]);
 
     const snowTreks = await t.api.get('/v1/trips?category=trek,snow&sort=price_low').expect(200);
-    expect(snowTreks.body.trips.map((x: { id: string }) => x.id)).toEqual(['chopta-tungnath', 'brahmatal', 'kedarkantha']);
+    expect(snowTreks.body.trips.map((x: { id: string }) => x.id)).toEqual([
+      'chopta-tungnath',
+      'dayara-bugyal',
+      'brahmatal',
+      'kedarkantha',
+    ]);
+
+    const bengaluru = await t.api.get('/v1/trips?from=bengaluru&sort=price_low').expect(200);
+    expect(bengaluru.body.trips.map((x: { id: string }) => x.id)).toEqual(['kudremukh', 'gokarna-women']);
 
     await t.api.get('/v1/trips?category=yachts').expect(400);
+  });
+
+  it('rates trips from their reviews and lists photos with credits', async () => {
+    const kasol = (await t.api.get('/v1/trips/kasol-kheerganga').expect(200)).body.trip;
+    expect(kasol).toMatchObject({ rating: 4.6, reviewCount: 5 });
+    expect(kasol.photos).toHaveLength(3);
+    expect(kasol.photos[0]).toEqual({
+      url: '/uploads/trips/kasol-kheerganga-1.jpg',
+      credit: expect.stringContaining('CC BY-SA 4.0'),
+    });
+    const brahmatal = (await t.api.get('/v1/trips/brahmatal').expect(200)).body.trip;
+    expect(brahmatal).toMatchObject({ rating: 0, reviewCount: 0 });
+
+    const page = (await t.api.get('/v1/trips/kedarkantha/reviews').expect(200)).body;
+    expect(page).toMatchObject({ rating: 4.8, reviewCount: 6 });
+    expect(page.stars).toEqual([
+      { stars: 5, count: 5 },
+      { stars: 4, count: 1 },
+      { stars: 3, count: 0 },
+      { stars: 2, count: 0 },
+      { stars: 1, count: 0 },
+    ]);
+    expect(page.reviews[0]).toMatchObject({ authorName: 'Ira S.', authorCity: 'Pune', rating: 5 });
+    await t.api.get('/v1/trips/atlantis/reviews').expect(404);
+  });
+
+  it('lists pickup cities and organiser profiles', async () => {
+    const { cities } = (await t.api.get('/v1/cities').expect(200)).body;
+    expect(cities[0]).toEqual({ name: 'Delhi', trips: 6 });
+    expect(cities.map((c: { name: string }) => c.name).sort()).toEqual(['Bengaluru', 'Dehradun', 'Delhi', 'Mumbai', 'Rishikesh']);
+
+    const { organiser } = (await t.api.get('/v1/organisers/garhwal-rovers').expect(200)).body;
+    expect(organiser).toMatchObject({ name: 'Garhwal Rovers', basedIn: 'Dehradun, Uttarakhand', reviewCount: 7, rating: 4.7 });
+    expect(organiser.about).toContain('Garhwali');
+    expect(organiser.trips.map((x: { id: string }) => x.id).sort()).toEqual(['brahmatal', 'chopta-tungnath', 'dayara-bugyal']);
+    await t.api.get('/v1/organisers/nobody').expect(404);
   });
 
   it('returns 404 for unknown trips and routes', async () => {
@@ -126,7 +172,16 @@ describe('sign-in', () => {
       refundPercentNow: 25,
       refundIfCancelledNow: 1200,
     });
-    expect(kasol.departure).toEqual({ id: 'kk-1218', start: '2026-12-18', end: '2026-12-21' });
+    expect(kasol.departure).toMatchObject({ id: 'kk-1218', start: '2026-12-18', end: '2026-12-21', leaderFrom: '2026-12-16' });
+    // The trip leader is shared 48 hours before departure, not before.
+    expect(kasol.departure.leader).toBeUndefined();
+    expect(kasol.trip.photo).toBe('/uploads/trips/kasol-kheerganga-1.jpg');
+    expect(me.body.travellers.map((x: { name: string }) => x.name)).toEqual(['Kabir Mehta', 'Riya Sharma']);
+
+    setNow(new Date('2026-12-16T09:00:00+05:30'));
+    const fresh = await t.signIn(DEMO_PHONE); // The old access token has long expired.
+    const later = await t.api.get('/v1/bookings/CMP-24817').set(fresh.auth).expect(200);
+    expect(later.body.booking.departure.leader).toEqual({ name: 'Karan Thakur', phone: '9816043210' });
   });
 });
 
@@ -314,5 +369,123 @@ describe('saved trips and private requests', () => {
       .send({ organiserId: 'wander-sisters', title: 'Office trip to Rishikesh', dates: '6–8 Mar', groupSize: 12 })
       .expect(201);
     expect(res.body.request).toMatchObject({ id: expect.stringMatching(/^REQ-\d+$/), status: 'awaiting' });
+  });
+});
+
+describe('reviews', () => {
+  it('lets a traveller rate a finished trip once', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    const before = (await t.api.get('/v1/bookings/CMP-24410').set(auth).expect(200)).body.booking;
+    expect(before.summary).toMatchObject({ isPast: true, canReview: true });
+
+    // Not before the trip has finished.
+    const early = await t.api.post('/v1/bookings/CMP-24817/review').set(auth).send({ rating: 5 }).expect(409);
+    expect(early.body.error.code).toBe('trip_not_finished');
+    await t.api.post('/v1/bookings/CMP-24410/review').set(auth).send({ rating: 6 }).expect(400);
+
+    const res = await t.api
+      .post('/v1/bookings/CMP-24410/review')
+      .set(auth)
+      .send({ rating: 4, body: '  Great sunset at the ridge.  ' })
+      .expect(201);
+    expect(res.body.booking.summary.canReview).toBe(false);
+    expect(res.body.booking.review).toMatchObject({ rating: 4, body: 'Great sunset at the ridge.', authorName: 'Aarav M.' });
+
+    const again = await t.api.post('/v1/bookings/CMP-24410/review').set(auth).send({ rating: 5 }).expect(409);
+    expect(again.body.error.code).toBe('already_reviewed');
+
+    const triund = (await t.api.get('/v1/trips/triund').expect(200)).body.trip;
+    expect(triund).toMatchObject({ reviewCount: 6, rating: 4.5 });
+    const other = await t.signIn('9000000030');
+    await t.api.post('/v1/bookings/CMP-24410/review').set(other.auth).send({ rating: 1 }).expect(404);
+  });
+
+  it('keeps reviews but drops the author when the account is deleted', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    await t.api.post('/v1/bookings/CMP-24410/review').set(auth).send({ rating: 5, body: 'Loved it' }).expect(201);
+    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(200);
+    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    await t.api.delete('/v1/me').set(auth).expect(204);
+    const page = (await t.api.get('/v1/trips/triund/reviews').expect(200)).body;
+    expect(page.reviews[0]).toMatchObject({ authorName: 'Former traveller', body: 'Loved it' });
+    expect(page.reviews[0].authorCity).toBeUndefined();
+  });
+});
+
+describe('saved travellers', () => {
+  it('adds, edits and removes the people you book for', async () => {
+    const { auth } = await t.signIn('9000000040');
+    const riya = { name: 'Riya Sharma', gender: 'Female', dob: '2000-07-22', phone: '+91 98999 88877' };
+    const created = await t.api.post('/v1/me/travellers').set(auth).send(riya).expect(201);
+    expect(created.body.traveller).toMatchObject({ name: 'Riya Sharma', phone: '9899988877' });
+    const id = created.body.traveller.id as string;
+
+    await t.api.post('/v1/me/travellers').set(auth).send({ ...riya, dob: '2099-01-01' }).expect(400);
+    const edited = await t.api.put(`/v1/me/travellers/${id}`).set(auth).send({ ...riya, name: 'Riya S. Sharma' }).expect(200);
+    expect(edited.body.traveller.name).toBe('Riya S. Sharma');
+
+    // Other people's travellers are invisible.
+    const other = await t.signIn('9000000041');
+    await t.api.put(`/v1/me/travellers/${id}`).set(other.auth).send(riya).expect(404);
+    await t.api.delete(`/v1/me/travellers/${id}`).set(other.auth).expect(404);
+    await t.api.delete('/v1/me/travellers/not-a-uuid').set(auth).expect(404);
+
+    await t.api.delete(`/v1/me/travellers/${id}`).set(auth).expect(204);
+    expect((await t.api.get('/v1/me/travellers').set(auth)).body.travellers).toEqual([]);
+  });
+});
+
+describe('app content', () => {
+  const policiesInForce = () => setNow(new Date('2026-12-11T10:00:00+05:30'));
+
+  it('serves the company details', async () => {
+    const res = await t.api.get('/v1/company').expect(200);
+    expect(res.body.company).toMatchObject({ brand: 'Compass', supportEmail: expect.stringContaining('@') });
+    expect(res.headers['cache-control']).toBe('public, max-age=300');
+    // The cache header stays on content routes only.
+    expect((await t.api.get('/v1/trips').expect(200)).headers['cache-control']).toBeUndefined();
+  });
+
+  it('serves policies with the real pricing rules filled in', async () => {
+    policiesInForce();
+    const list = await t.api.get('/v1/legal').expect(200);
+    expect(list.body.documents.map((d: { slug: string }) => d.slug)).toEqual(['terms', 'privacy', 'cancellation', 'payments']);
+    expect(list.body.documents[0]).toMatchObject({ title: 'Terms of use', version: 1, effectiveFrom: '2026-12-11' });
+
+    for (const { slug } of list.body.documents as { slug: string }[]) {
+      const doc = (await t.api.get(`/v1/legal/${slug}`).expect(200)).body.document;
+      expect(JSON.stringify(doc)).not.toContain('{{');
+    }
+    const cancellation = JSON.stringify((await t.api.get('/v1/legal/cancellation')).body.document);
+    expect(cancellation).toContain('30 or more days before departure: 90%');
+    expect(cancellation).toContain('15 to 29 days before: 70%');
+    expect(cancellation).toContain('6 days before departure or later');
+    expect(cancellation).toContain('pay the ₹4,800 deposit');
+    expect(cancellation).toContain('which is ₹3,360');
+    const payments = JSON.stringify((await t.api.get('/v1/legal/payments')).body.document);
+    expect(payments).toContain('Pay 30% now');
+    expect(payments).toContain('include 5% GST');
+
+    await t.api.get('/v1/legal/nope').expect(404);
+  });
+
+  it('shows a new policy version only once it takes effect, and keeps the old one', async () => {
+    policiesInForce();
+    const [v1] = await t.ctx.db.select().from(legalDocuments).where(eq(legalDocuments.slug, 'terms'));
+    await t.ctx.db.insert(legalDocuments).values({ ...v1!, id: undefined, version: 2, title: 'Terms of use (new)', effectiveFrom: '2027-01-01' });
+
+    expect((await t.api.get('/v1/legal/terms')).body.document).toMatchObject({ version: 1, title: 'Terms of use' });
+    setNow(new Date('2027-01-01T09:00:00+05:30'));
+    expect((await t.api.get('/v1/legal/terms')).body.document).toMatchObject({ version: 2, title: 'Terms of use (new)' });
+    expect((await t.api.get('/v1/legal')).body.documents).toHaveLength(4);
+    expect(await t.ctx.db.select().from(legalDocuments)).toHaveLength(5);
+  });
+
+  it('serves help questions grouped by topic', async () => {
+    const res = await t.api.get('/v1/faqs').expect(200);
+    const groups = res.body.groups as { title: string; items: { q: string; a: string; policy?: string }[] }[];
+    expect(groups.map((g) => g.title)).toEqual(['Booking', 'Payments', 'Cancellations and refunds', 'On the trip', 'Your account']);
+    expect(JSON.stringify(groups)).not.toContain('{{');
+    expect(groups[0]!.items[1]).toMatchObject({ q: 'Is my seat confirmed if I only pay 30%?', policy: 'payments' });
   });
 });

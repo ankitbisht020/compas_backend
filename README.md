@@ -1,14 +1,16 @@
 # Compass API
 
-Express 5 + TypeScript + PostgreSQL (Drizzle ORM). Serves the traveller app today; the organiser
-portal and admin panel will use the same API.
+Express 5 + TypeScript + PostgreSQL (Drizzle ORM). Serves the traveller app and the organiser
+(partner) portal; trip review and per-organiser settings are done with an admin CLI until the
+admin panel exists.
 
 ## Run it
 
 ```bash
 npm install
 npm run dev        # http://localhost:4000, restarts on file changes
-npm test           # 24 tests, each file on its own in-memory Postgres
+npm test           # 46 tests, each file on its own in-memory Postgres
+npm run admin      # admin commands, see "Admin CLI" below
 npm run typecheck
 ```
 
@@ -18,14 +20,32 @@ start. To use a real Postgres instead, start one (`docker compose up -d`) and se
 `.env` (copy `.env.example`).
 
 Images are saved in `./uploads` (`trips/`, `organisers/`, `users/`) and served at
-`http://localhost:4000/uploads/<path>`; see `uploads/README.md`.
+`http://localhost:4000/uploads/<path>`; see `uploads/README.md`. The database stores paths relative to
+that folder (`trips/brahmatal-1.jpg`) and the API returns `MEDIA_BASE_URL` + path (default `/uploads`, so
+the app prefixes its API address). Point `MEDIA_BASE_URL` at a CDN or bucket later without touching
+the data.
+
+Uploaded photos (trip photos from organisers, travellers' profile pictures) are re-encoded with
+sharp before they are saved: resized, turned into JPEG and stripped of EXIF data, which removes GPS
+location. Tests write uploads to a temporary folder. KYC documents (PAN, Aadhaar) must never go in
+`uploads/`: that folder is public.
 
 Node 24 runs the TypeScript files directly, so there is no build step.
 
 ### Demo data
 
-The same catalogue the mobile app shows (7 trips, 5 organisers, departures Dec 2026 – Jan 2027),
-plus a demo traveller: **+91 98765 43210** (Aarav Mehta) with two bookings and a private request.
+12 trips from 7 organisers, leaving from Delhi, Dehradun, Rishikesh, Mumbai and Bengaluru
+(departures Dec 2026 – Jan 2027), with 44 traveller reviews and 36 real photos. The photos are from
+Wikimedia Commons under CC licences: they live in `seed-images/` with their author and licence in
+`seed-images/credits.json`, are copied into `uploads/` when the data is loaded, and the app shows the
+credit on each photo.
+
+Demo traveller: **+91 98765 43210** (Aarav Mehta) with two saved travellers, a private request, an
+upcoming booking and a finished Triund trip (`CMP-24410`) that can be reviewed.
+
+Demo organiser: **+91 98110 22334** (Rohit Negi, owner of Parvati Trails) with a draft trip
+(`hampta-pass`) and made-up confirmed bookings (phones `900000xxxx`) that fill the booked seats on
+Parvati Trails' departures, so the traveller lists match the seat counts.
 
 Outside production, OTP codes are printed in the server log **and** returned as `devCode` from
 `POST /v1/auth/otp`, so the app can be tested without SMS.
@@ -64,19 +84,48 @@ Limits: one code per 30 s and 5 per hour per number, 5 wrong tries per code, cod
 | Route | Notes |
 | --- | --- |
 | `GET /v1/categories` | |
-| `GET /v1/trips` | `?q=&category=trek,snow&maxPrice=10000&sort=recommended\|soonest\|price_low\|price_high\|rating&organiser=&limit=` |
+| `GET /v1/cities` | Pickup cities with their number of trips |
+| `GET /v1/trips` | `?q=&category=trek,snow&maxPrice=10000&from=Delhi&sort=recommended\|soonest\|price_low\|price_high\|rating&organiser=&limit=` |
 | `GET /v1/trips/:id` | Trip with organiser and upcoming departures (`seatsLeft` excludes seats others are holding) |
-| `GET /v1/organisers/:id` | Organiser with their trips |
+| `GET /v1/trips/:id/reviews` | `{ rating, reviewCount, stars: [{ stars, count }], reviews }` |
+| `GET /v1/organisers/:id` | Organiser (with rating, based in, about) and their trips |
+
+Ratings and review counts are worked out from the `reviews` table, never stored on the trip.
+
+### App content (public)
+
+| Route | Returns |
+| --- | --- |
+| `GET /v1/company` | Brand, legal name, support and grievance contacts, WhatsApp number |
+| `GET /v1/legal` | Policies in force: `[{ slug, title, summary, version, effectiveFrom }]` |
+| `GET /v1/legal/:slug` | One policy with its `sections: [{ heading, blocks }]` (a block is a paragraph or a list) |
+| `GET /v1/faqs` | Help questions: `[{ title, items: [{ id, q, a, policy? }] }]` |
+
+These live in the `settings` (key `company`), `legal_documents` and `faqs` tables. The first
+text comes from `src/db/content-data.ts` and is inserted on startup only where a table is empty,
+production included; after that, edit the rows. To change a policy, insert a new row with the same
+`slug` and the next `version` (and a future `effectiveFrom` if it should start later) rather than
+editing the old one, so the wording each traveller agreed to is kept.
+
+Text can use placeholders, filled in when served, so policies always quote the real rules:
+`{{brand}}`, `{{legalName}}`, `{{supportEmail}}`, `{{grievanceOfficer}}`, `{{grievanceEmail}}`,
+`{{holdMinutes}}`, `{{depositPercent}}`, `{{gstPercent}}`, `{{balanceDays}}`,
+`{{refund1Percent}}`/`{{refund1Days}}` (and 2, 3), `{{refund2DaysTo}}`, `{{refund3DaysTo}}`,
+`{{noRefundDays}}`, `{{examplePrice}}`, `{{exampleDeposit}}`, `{{exampleRefund}}`
+(see `templateValues` in `src/services/content.ts`).
 
 ### Me
 
 | Route | Notes |
 | --- | --- |
-| `GET /v1/me` | `{ user, saved, bookings, requests }`: everything the app needs after sign-in |
+| `GET /v1/me` | `{ user, saved, bookings, requests, travellers }`: everything the app needs after sign-in |
 | `DELETE /v1/me` | Delete the account: personal data wiped, sessions ended; refused (409) while a confirmed trip hasn't finished |
 | `PATCH /v1/me` | Any of `name, email, gender, dob (YYYY-MM-DD), city, emergencyName, emergencyPhone, whatsappOptIn` |
+| `PUT /v1/me/avatar` | Profile picture: multipart field `photo` (JPG/PNG/WebP, up to 10 MB), cropped to 512×512; returns `{ user }` with `avatarUrl` |
+| `DELETE /v1/me/avatar` | Remove the profile picture |
 | `GET /v1/me/saved`, `PUT`/`DELETE /v1/me/saved/:tripId` | Saved trips |
 | `GET`/`POST /v1/me/requests` | Private trip requests `{ organiserId, title, dates, groupSize, notes? }` |
+| `GET`/`POST /v1/me/travellers`, `PUT`/`DELETE /v1/me/travellers/:id` | Saved travellers `{ name, gender, dob, phone }` (up to 20) |
 
 ### Booking and paying
 
@@ -88,20 +137,71 @@ POST /v1/payments/:id/confirm      { payload }                      → booking 
 POST /v1/bookings/:code/payments                                    → payment for the balance (or a retry)
 POST /v1/bookings/:code/cancel                                      → booking (cancelled, refund)
 GET  /v1/bookings, GET /v1/bookings/:code
+POST /v1/bookings/:code/review     { rating: 1-5, body? }           → booking (with review)
 DELETE /v1/holds/:id                                                → give seats back early
 ```
 
 The server prices everything itself from the trip; the app never sends amounts. Each booking
 includes a `summary` with `paid`, `balance`, `balanceDueDate`, `noRefundFrom`, `refundPercentNow`
-and `refundIfCancelledNow`, so screens don't have to repeat the money rules.
+and `refundIfCancelledNow`, so screens don't have to repeat the money rules, plus `isPast` and
+`canReview` (confirmed, trip finished, not reviewed yet: one review per booking).
+
+A confirmed booking's departure shows the trip leader (name and phone) from two days before the
+start (`leaderFrom`), and the WhatsApp group link (`groupChatUrl`) once the organiser has set it,
+until the trip ends.
 
 Money rules (`src/domain/pricing.ts`): 30% deposit rounded to ₹100 per seat; balance due 7 days
-before departure (after that, full payment only); prices include 5% GST; cancellation refunds 90%
-until 30 days out, 70% until 15, 25% until 7, then nothing, applied to the amount paid. If a hold
+before departure (after that, full payment only); prices include 5% GST. Each departure has its own
+price; a trip's `price` is its lowest upcoming one ("from"). Standard cancellation refunds are 90%
+until 30 days out, 70% until 15, 25% until 7, then nothing, applied to the amount paid. A trip can
+have its own rules (`cancellation` on the trip: `{ refundable, tiers: [{ daysBefore, percent }] }`)
+if an admin has allowed that organiser; a booking keeps the rules it was made under. If a hold
 lapses during payment and the seats are gone, the payment is refunded automatically.
 
 With `PAYMENT_PROVIDER=mock` every payment succeeds; send `{ "payload": { "fail": true } }` to test
 a failure, or `{ "payload": { "method": "Card" } }` to choose the receipt's method.
+
+### Partner (organiser) portal
+
+Everything under `/v1/partner` needs a signed-in user. `GET /me` and `POST /signup` work for any
+user; the rest answer 403 `not_a_partner` unless the user belongs to an organiser. An organiser
+only ever sees its own trips, departures and travellers.
+
+| Route | What it does |
+| --- | --- |
+| `GET /v1/partner/me` | `{ user, organiser, role }`; `organiser` is null before sign-up |
+| `POST /v1/partner/signup` | `{ name, businessName, businessType, basedIn, instagram?, tripsPerMonth, acceptTerms: true }`. Starts 3 months commission-free |
+| `GET /v1/partner/overview` | Stats, next departures, upcoming payouts and a worked payout example |
+| `GET /v1/partner/payout-preview?price=` | Commission, gateway fee, taxes withheld and the two payouts for one seat |
+| `GET`/`POST /v1/partner/trips` | List trips with counts; create a draft |
+| `GET`/`PATCH /v1/partner/trips/:id` | Trip with departures, cancellation options (`customAllowed`, standard, presets) and what's missing before submitting |
+| `POST /v1/partner/trips/:id/submit` | Draft → in review (an organiser's first 3 trips) or straight to live; 400 `trip_incomplete` lists what's missing |
+| `PUT /v1/partner/trips/:id/cancellation` | `{ rules }` or `{ rules: null }` for standard; 403 `custom_cancellation_disabled` unless an admin turned it on |
+| `POST /v1/partner/trips/:id/photos` | Multipart field `photos` (up to 10 per trip, 10 MB each) |
+| `PUT /v1/partner/trips/:id/photos`, `DELETE …/photos/:photoId` | Reorder `{ ids: [...] }`; remove one |
+| `POST /v1/partner/trips/:id/departures` | `{ start, capacity, price, minGroup?, bookingsCloseDays?, published? }` |
+| `GET /v1/partner/departures?when=upcoming\|past` | Departures with seats, status, booked value and payouts |
+| `GET /v1/partner/departures/:id` | Traveller list: each traveller's details, payment status, the booker's emergency contact and photo, money collected and pending |
+| `GET /v1/partner/departures/:id/travellers.csv` | The same list as a spreadsheet |
+| `PATCH`/`DELETE /v1/partner/departures/:id` | Change seats, price, publish/unpublish, bookings cut-off; 409 when it would affect existing bookings |
+| `PATCH /v1/partner/departures/:id/leader` | `{ leaderName?, leaderPhone?, groupChatUrl? }`, null to clear (the link must start with `https://chat.whatsapp.com/`) |
+
+Fees (`src/domain/fees.ts`): 12% commission + 18% GST on it (0% during the launch offer), payment
+gateway 2% + 18% GST, and 0.5% TCS + 0.1% TDS withheld on the price before GST. The organiser gets
+25% of the rest five days before departure and 75% two days after the trip ends.
+
+### Admin CLI
+
+```bash
+npm run admin -- trips:review                         # trips waiting for review
+npm run admin -- trips:approve <tripId>
+npm run admin -- trips:reject <tripId> "<note for the organiser>"
+npm run admin -- organisers                           # organisers and their settings
+npm run admin -- custom-cancellation <organiserId> on|off
+```
+
+Turning custom cancellation off puts all of that organiser's trips back on the standard rules
+(existing bookings keep theirs).
 
 ## Layout
 
@@ -111,10 +211,12 @@ src/
   app.ts            Express app: middleware and routes
   config.ts         environment variables (validated)
   db/               schema, connection, migrations CLI, demo seed
-  domain/pricing.ts deposit, GST, balance date, refund tiers
-  services/         business logic (auth, catalog, bookings, users, requests, payment + SMS providers)
+  domain/pricing.ts deposit, GST, balance date, refund tiers and rules
+  domain/fees.ts    organiser commission, gateway fee, taxes withheld, payouts
+  admin/cli.ts      admin commands
+  services/         business logic (auth, catalog, bookings, users, requests, partner-*, payment + SMS providers)
   routes/           HTTP layer: validate input, call a service, send JSON
-  lib/              auth tokens, errors, clock (India time), validation schemas
+  lib/              auth tokens, errors, clock (India time), validation schemas, uploads
 drizzle/            SQL migrations
 test/               API and pricing tests
 ```
@@ -124,6 +226,9 @@ test/               API and pricing tests
 - Razorpay: implement `PaymentProvider` in `src/services/payments.ts` (create order, verify the
   checkout signature, refunds) plus a webhook for payments that complete after the app closes.
 - SMS/WhatsApp gateway (e.g. MSG91 or Gupshup) behind `SmsProvider`.
-- Organiser and admin routes (trip editing, departures, bookings list, payouts, KYC).
-- Trip photos (uploads to object storage); trips still use illustration palettes.
+- Organiser KYC (PAN, Aadhaar, bank account) in private storage, the payouts page, enquiries and
+  reviews in the partner portal, and staff invites.
+- An admin panel to replace the CLI.
+- Object storage (S3 or similar) for uploads instead of the local folder.
+- When an organiser cancels a departure: refund everyone and add the 10% travel credit.
 - A scheduled job to cancel unpaid balances after the due date.

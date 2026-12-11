@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { AppContext } from '../context.ts';
 import { currentUserId, requireAuth } from '../lib/auth.ts';
-import { bookingBody, confirmPaymentBody, holdBody } from '../lib/validation.ts';
+import { bookingBody, confirmPaymentBody, holdBody, reviewBody } from '../lib/validation.ts';
 import {
   cancelBooking,
   confirmPayment,
@@ -10,6 +10,7 @@ import {
   getMyBooking,
   listMyBookings,
   releaseHold,
+  reviewBooking,
   startPayment,
 } from '../services/bookings.ts';
 
@@ -20,6 +21,7 @@ import {
  *   POST /payments/:id/confirm       after checkout succeeds; confirms the booking
  *   POST /bookings/:code/payments    new order for the balance (or to retry a failed payment)
  *   POST /bookings/:code/cancel      cancel with the refund tier that applies today
+ *   POST /bookings/:code/review      rate the trip once it has finished
  */
 export function bookingRoutes(ctx: AppContext) {
   const router = Router();
@@ -55,6 +57,11 @@ export function bookingRoutes(ctx: AppContext) {
 
   router.post('/bookings/:code/cancel', async (req, res) => {
     res.json({ booking: await cancelBooking(ctx, currentUserId(res), req.params.code) });
+  });
+
+  router.post('/bookings/:code/review', async (req, res) => {
+    const input = reviewBody.parse(req.body);
+    res.status(201).json({ booking: await reviewBooking(ctx, currentUserId(res), req.params.code, input) });
   });
 
   router.post('/payments/:id/confirm', async (req, res) => {

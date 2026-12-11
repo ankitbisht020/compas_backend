@@ -16,6 +16,11 @@ const schema = z
     PORT: z.coerce.number().int().positive().default(4000),
     DATABASE_URL: z.string().optional().transform((v) => v || undefined),
     PGLITE_DIR: z.string().default('.data/pglite'),
+    /**
+     * Base URL for image links in API responses. Defaults to "/uploads" (this server, relative,
+     * so the app adds its own API address). Set to the CDN/bucket URL in production.
+     */
+    MEDIA_BASE_URL: z.string().optional().transform((v) => (v?.trim() || '/uploads').replace(/\/$/, '')),
     /** Where uploaded images are saved in development, served at /uploads. */
     UPLOADS_DIR: z.string().optional().transform((v) => v?.trim() || 'uploads'),
     JWT_SECRET: z.string().optional().transform((v) => v || undefined),

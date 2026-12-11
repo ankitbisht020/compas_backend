@@ -15,7 +15,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node src/db/cli.ts migrate",
     "db:seed": "node src/db/cli.ts seed",
-    "db:reset": "node src/db/cli.ts reset"
+    "db:reset": "node src/db/cli.ts reset",
+    "admin": "node src/admin/cli.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",
@@ -25,14 +26,17 @@
     "express-rate-limit": "^8.7.6",
     "helmet": "^9.0.0",
     "jose": "^6.3.1",
+    "multer": "^2.5.0",
     "pg": "^8.23.1",
     "pino": "^10.4.0",
     "pino-http": "^11.0.0",
+    "sharp": "^0.35.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
+    "@types/multer": "^2.3.0",
     "@types/node": "^24.19.4",
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.1",

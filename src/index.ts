@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { createApp } from './app.ts';
 import { loadConfig } from './config.ts';
 import { openDatabase } from './db/client.ts';
-import { seedIfEmpty } from './db/seed.ts';
+import { copySeedImages, seedContent, seedIfEmpty } from './db/seed.ts';
 import { createLogger } from './logger.ts';
 import { mockPayments } from './services/payments.ts';
 import { consoleSms } from './services/sms.ts';
@@ -14,7 +14,9 @@ mkdirSync(config.uploadsDir, { recursive: true });
 
 const database = await openDatabase({ url: config.DATABASE_URL, pgliteDir: config.pgliteDir });
 await database.migrate();
+await seedContent(database.db);
 if (!config.isProd && (await seedIfEmpty(database.db))) {
+  copySeedImages(config.uploadsDir);
   log.info('Empty database: loaded the demo catalogue and demo traveller (+91 98765 43210).');
 }
 
