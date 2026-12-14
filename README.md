@@ -9,7 +9,7 @@ admin panel exists.
 ```bash
 npm install
 npm run dev        # http://localhost:4000, restarts on file changes
-npm test           # 46 tests, each file on its own in-memory Postgres
+npm test           # 48 tests, each file on its own in-memory Postgres
 npm run admin      # admin commands, see "Admin CLI" below
 npm run typecheck
 ```
@@ -30,7 +30,9 @@ sharp before they are saved: resized, turned into JPEG and stripped of EXIF data
 location. Tests write uploads to a temporary folder. KYC documents (PAN, Aadhaar) must never go in
 `uploads/`: that folder is public.
 
-Node 24 runs the TypeScript files directly, so there is no build step.
+Node 24 runs the TypeScript files directly, so there is no build step. GitHub Actions
+(`.github/workflows/ci.yml`) runs the typecheck and tests on pushes to `main` and `develop` and on
+pull requests.
 
 ### Demo data
 
@@ -97,13 +99,14 @@ Ratings and review counts are worked out from the `reviews` table, never stored 
 | Route | Returns |
 | --- | --- |
 | `GET /v1/company` | Brand, legal name, support and grievance contacts, WhatsApp number |
-| `GET /v1/legal` | Policies in force: `[{ slug, title, summary, version, effectiveFrom }]` |
+| `GET /v1/legal` | Travellers' policies in force: `[{ slug, title, summary, version, effectiveFrom }]`; `?audience=organiser` lists the organiser agreement instead |
 | `GET /v1/legal/:slug` | One policy with its `sections: [{ heading, blocks }]` (a block is a paragraph or a list) |
 | `GET /v1/faqs` | Help questions: `[{ title, items: [{ id, q, a, policy? }] }]` |
 
 These live in the `settings` (key `company`), `legal_documents` and `faqs` tables. The first
-text comes from `src/db/content-data.ts` and is inserted on startup only where a table is empty,
-production included; after that, edit the rows. To change a policy, insert a new row with the same
+text comes from `src/db/content-data.ts` and is inserted on startup where a table is empty,
+production included; a policy whose `slug` isn't in `legal_documents` yet is added too, and
+existing ones are never overwritten. After that, edit the rows. To change a policy, insert a new row with the same
 `slug` and the next `version` (and a future `effectiveFrom` if it should start later) rather than
 editing the old one, so the wording each traveller agreed to is kept.
 
@@ -111,8 +114,11 @@ Text can use placeholders, filled in when served, so policies always quote the r
 `{{brand}}`, `{{legalName}}`, `{{supportEmail}}`, `{{grievanceOfficer}}`, `{{grievanceEmail}}`,
 `{{holdMinutes}}`, `{{depositPercent}}`, `{{gstPercent}}`, `{{balanceDays}}`,
 `{{refund1Percent}}`/`{{refund1Days}}` (and 2, 3), `{{refund2DaysTo}}`, `{{refund3DaysTo}}`,
-`{{noRefundDays}}`, `{{examplePrice}}`, `{{exampleDeposit}}`, `{{exampleRefund}}`
-(see `templateValues` in `src/services/content.ts`).
+`{{noRefundDays}}`, `{{examplePrice}}`, `{{exampleDeposit}}`, `{{exampleRefund}}`, and for the
+organiser agreement (`organiser-terms`, audience `organiser`) `{{commissionPercent}}`,
+`{{gstOnFeesPercent}}`, `{{gatewayPercent}}`, `{{tcsPercent}}`, `{{tdsPercent}}`,
+`{{launchOfferMonths}}`, `{{payoutBeforePercent}}`/`{{payoutBeforeDays}}` and
+`{{payoutAfterPercent}}`/`{{payoutAfterDays}}` (see `templateValues` in `src/services/content.ts`).
 
 ### Me
 
@@ -179,7 +185,7 @@ only ever sees its own trips, departures and travellers.
 | `PUT /v1/partner/trips/:id/cancellation` | `{ rules }` or `{ rules: null }` for standard; 403 `custom_cancellation_disabled` unless an admin turned it on |
 | `POST /v1/partner/trips/:id/photos` | Multipart field `photos` (up to 10 per trip, 10 MB each) |
 | `PUT /v1/partner/trips/:id/photos`, `DELETE …/photos/:photoId` | Reorder `{ ids: [...] }`; remove one |
-| `POST /v1/partner/trips/:id/departures` | `{ start, capacity, price, minGroup?, bookingsCloseDays?, published? }` |
+| `POST /v1/partner/trips/:id/departures` | `{ start, capacity, price, minGroup?, bookingsCloseDays?, published? }`; 409 `date_taken` if the trip already has a departure that day |
 | `GET /v1/partner/departures?when=upcoming\|past` | Departures with seats, status, booked value and payouts |
 | `GET /v1/partner/departures/:id` | Traveller list: each traveller's details, payment status, the booker's emergency contact and photo, money collected and pending |
 | `GET /v1/partner/departures/:id/travellers.csv` | The same list as a spreadsheet |

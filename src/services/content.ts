@@ -17,6 +17,17 @@ import {
   REFUND_SCHEDULE,
   refundAmount,
 } from '../domain/pricing.ts';
+import {
+  COMMISSION_RATE,
+  GATEWAY_RATE,
+  GST_ON_FEES_RATE,
+  LAUNCH_OFFER_MONTHS,
+  PAYOUT_AFTER_DAYS,
+  PAYOUT_BEFORE_DAYS,
+  PAYOUT_BEFORE_SHARE,
+  TCS_RATE,
+  TDS_RATE,
+} from '../domain/fees.ts';
 import { todayIso } from '../lib/clock.ts';
 import { notFound } from '../lib/errors.ts';
 
@@ -43,6 +54,8 @@ export async function getCompany(ctx: AppContext): Promise<CompanyDetails> {
 
 const inr = (n: number) => `₹${n.toLocaleString('en-IN')}`;
 const pct = (rate: number) => `${Math.round(rate * 100)}%`;
+/** For rates below 1%: 0.005 → "0.5%". */
+const finePct = (rate: number) => `${Number((rate * 100).toFixed(2))}%`;
 
 /** Every placeholder the text may use, with its current value. */
 export function templateValues(company: CompanyDetails): Record<string, string> {
@@ -71,6 +84,17 @@ export function templateValues(company: CompanyDetails): Record<string, string> 
     examplePrice: inr(7999),
     exampleDeposit: inr(example.payNow),
     exampleRefund: inr(refundAmount(example.payNow, t2.percent)),
+    // Organiser fees and payouts (domain/fees.ts).
+    commissionPercent: pct(COMMISSION_RATE),
+    gstOnFeesPercent: pct(GST_ON_FEES_RATE),
+    gatewayPercent: pct(GATEWAY_RATE),
+    tcsPercent: finePct(TCS_RATE),
+    tdsPercent: finePct(TDS_RATE),
+    launchOfferMonths: String(LAUNCH_OFFER_MONTHS),
+    payoutBeforePercent: pct(PAYOUT_BEFORE_SHARE),
+    payoutAfterPercent: pct(1 - PAYOUT_BEFORE_SHARE),
+    payoutBeforeDays: String(PAYOUT_BEFORE_DAYS),
+    payoutAfterDays: String(PAYOUT_AFTER_DAYS),
   };
 }
 
@@ -92,12 +116,14 @@ const fillBlock = (block: LegalBlock, values: Record<string, string>): LegalBloc
 const fillSections = (sections: LegalSection[], values: Record<string, string>) =>
   sections.map((s) => ({ heading: fillTemplate(s.heading, values), blocks: s.blocks.map((b) => fillBlock(b, values)) }));
 
+export type LegalAudience = (typeof legalDocuments.$inferSelect)['audience'];
+
 /** The version of each policy in force today, in display order. */
-async function currentDocuments(ctx: AppContext) {
+async function currentDocuments(ctx: AppContext, audience: LegalAudience) {
   const rows = await ctx.db
     .select()
     .from(legalDocuments)
-    .where(lte(legalDocuments.effectiveFrom, todayIso()))
+    .where(and(eq(legalDocuments.audience, audience), lte(legalDocuments.effectiveFrom, todayIso())))
     .orderBy(asc(legalDocuments.slug), desc(legalDocuments.version));
   const latest = new Map<string, (typeof rows)[number]>();
   for (const row of rows) if (!latest.has(row.slug)) latest.set(row.slug, row);
@@ -116,9 +142,10 @@ function toLegalSummary(row: LegalRow, values: Record<string, string>) {
   };
 }
 
-export async function listLegalDocuments(ctx: AppContext) {
+/** Policies in force for travellers (the app) or organisers (the partner portal). */
+export async function listLegalDocuments(ctx: AppContext, audience: LegalAudience = 'traveller') {
   const values = templateValues(await getCompany(ctx));
-  return (await currentDocuments(ctx)).map((row) => toLegalSummary(row, values));
+  return (await currentDocuments(ctx, audience)).map((row) => toLegalSummary(row, values));
 }
 
 export async function getLegalDocument(ctx: AppContext, slug: string) {

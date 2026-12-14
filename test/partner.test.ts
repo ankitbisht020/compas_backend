@@ -170,7 +170,13 @@ describe('creating a trip', () => {
     await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2026-12-01', capacity: 10, price: 6999 }).expect(400);
     const dep = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-01-15', capacity: 12, price: 6999, minGroup: 6 }).expect(201);
     expect(dep.body.departures[0]).toMatchObject({ id: `${id}-2027-01-15`, end: '2027-01-17', bookingsCloseDays: 2, published: true });
-    await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 12, price: 7499 }).expect(201);
+    const added = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 12, price: 7499 }).expect(201);
+    // One departure per date: adding or moving onto a taken date is refused.
+    const twice = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 8, price: 7499 }).expect(409);
+    expect(twice.body.error.code).toBe('date_taken');
+    const febId = (added.body.departures as { id: string; start: string }[]).find((d) => d.start === '2027-02-05')!.id;
+    await t.api.patch(`/v1/partner/departures/${febId}`).set(auth).send({ start: '2027-01-15' }).expect(409);
+    await t.api.patch(`/v1/partner/departures/${febId}`).set(auth).send({ start: '2027-02-05', price: 7499 }).expect(200);
 
     // Parvati has 2 live trips, so this one is checked first.
     const submitted = await t.api.post(`/v1/partner/trips/${id}/submit`).set(auth).expect(200);

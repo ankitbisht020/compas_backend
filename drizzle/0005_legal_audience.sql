@@ -1,0 +1,1 @@
+ALTER TABLE "legal_documents" ADD COLUMN "audience" text DEFAULT 'traveller' NOT NULL;

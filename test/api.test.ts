@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { legalDocuments } from '../src/db/schema.ts';
+import { seedContent } from '../src/db/seed.ts';
 import { DEMO_PHONE } from '../src/db/seed.ts';
 import { advanceMinutes, setNow, setup } from './helpers.ts';
 
@@ -478,7 +479,31 @@ describe('app content', () => {
     setNow(new Date('2027-01-01T09:00:00+05:30'));
     expect((await t.api.get('/v1/legal/terms')).body.document).toMatchObject({ version: 2, title: 'Terms of use (new)' });
     expect((await t.api.get('/v1/legal')).body.documents).toHaveLength(4);
-    expect(await t.ctx.db.select().from(legalDocuments)).toHaveLength(5);
+    expect(await t.ctx.db.select().from(legalDocuments)).toHaveLength(6);
+  });
+
+  it('keeps the organiser agreement out of the traveller list, with the real fees filled in', async () => {
+    setNow(new Date('2026-12-14T10:00:00+05:30'));
+    const travellerSlugs = (await t.api.get('/v1/legal').expect(200)).body.documents.map((d: { slug: string }) => d.slug);
+    expect(travellerSlugs).not.toContain('organiser-terms');
+    const organiser = (await t.api.get('/v1/legal?audience=organiser').expect(200)).body.documents;
+    expect(organiser).toEqual([expect.objectContaining({ slug: 'organiser-terms', title: 'Organiser agreement', effectiveFrom: '2026-12-14' })]);
+
+    const doc = JSON.stringify((await t.api.get('/v1/legal/organiser-terms').expect(200)).body.document);
+    expect(doc).not.toContain('{{');
+    expect(doc).toContain('commission of 12% of the price, plus 18% GST');
+    expect(doc).toContain('GST TCS of 0.5% and income-tax TDS of 0.1%');
+    expect(doc).toContain('25% of what you are owed 5 days before it leaves, and the remaining 75% 2 days after it ends');
+    expect(doc).toContain('within 3 months of the day you join');
+  });
+
+  it('adds a new policy to a database that already has the others, without touching them', async () => {
+    await t.ctx.db.delete(legalDocuments).where(eq(legalDocuments.slug, 'organiser-terms'));
+    await t.ctx.db.update(legalDocuments).set({ title: 'Edited terms' }).where(eq(legalDocuments.slug, 'terms'));
+    await seedContent(t.ctx.db);
+    const rows = await t.ctx.db.select().from(legalDocuments);
+    expect(rows.map((r) => r.slug).sort()).toEqual(['cancellation', 'organiser-terms', 'payments', 'privacy', 'terms']);
+    expect(rows.find((r) => r.slug === 'terms')!.title).toBe('Edited terms');
   });
 
   it('serves help questions grouped by topic', async () => {

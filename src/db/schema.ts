@@ -435,8 +435,10 @@ export const legalDocuments = pgTable(
   'legal_documents',
   {
     id: uuid().primaryKey().defaultRandom(),
-    /** "terms", "privacy", "cancellation", "payments" */
+    /** "terms", "privacy", "cancellation", "payments", "organiser-terms" */
     slug: text().notNull(),
+    /** Who the document is for: travellers (the app's policy list) or organisers (the partner portal). */
+    audience: text({ enum: ['traveller', 'organiser'] }).notNull().default('traveller'),
     version: integer().notNull(),
     /** Order in lists of policies. */
     position: integer().notNull(),
