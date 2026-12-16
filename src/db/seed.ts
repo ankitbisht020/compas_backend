@@ -95,7 +95,8 @@ export async function seedContent(db: Db) {
 export async function seed(db: Db) {
   await seedContent(db);
   await db.transaction(async (tx) => {
-    await tx.insert(organisers).values(Object.values(SEED_ORGANISERS));
+    // The demo organisers sell already, so their applications are approved.
+    await tx.insert(organisers).values(Object.values(SEED_ORGANISERS).map((o) => ({ ...o, applicationStatus: 'approved' as const })));
     await tx.insert(trips).values(
       SEED_TRIPS.map(({ departures: _deps, ...trip }) => ({ ...trip, status: 'published' as const })),
     );

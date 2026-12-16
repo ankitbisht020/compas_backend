@@ -56,8 +56,43 @@ export const organisers = pgTable('organisers', {
   customCancellation: boolean().notNull().default(false),
   /** No commission on bookings for departures starting before this date (launch offer). */
   commissionFreeUntil: date({ mode: 'string' }),
+  /**
+   * The organiser's application to sell on Compass: draft (adding business documents) →
+   * submitted → approved or rejected (fix and submit again). Trips go live only once approved.
+   */
+  applicationStatus: text({ enum: ['draft', 'submitted', 'approved', 'rejected'] }).notNull().default('draft'),
+  applicationSubmittedAt: timestamp({ withTimezone: true }),
+  applicationReviewedAt: timestamp({ withTimezone: true }),
+  /** Why Compass rejected the application, shown to the organiser. */
+  applicationNote: text(),
   ...timestamps,
 });
+
+export const ORGANISER_DOCUMENT_KINDS = ['pan', 'business_proof', 'bank_proof', 'tourism_registration'] as const;
+export type OrganiserDocumentKind = (typeof ORGANISER_DOCUMENT_KINDS)[number];
+
+/**
+ * Business documents an organiser uploads with their application. Stored in the PRIVATE folder
+ * (never the public uploads/) and served only to the organiser's members and to admins.
+ */
+export const organiserDocuments = pgTable(
+  'organiser_documents',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    organiserId: text()
+      .notNull()
+      .references(() => organisers.id, { onDelete: 'cascade' }),
+    kind: text({ enum: ORGANISER_DOCUMENT_KINDS }).notNull(),
+    /** Path inside the private folder, e.g. "organiser-docs/parvati-trails/<uuid>.pdf". */
+    path: text().notNull(),
+    /** The name of the file the organiser uploaded, for display. */
+    fileName: text().notNull(),
+    mimeType: text().notNull(),
+    size: integer().notNull(),
+    ...timestamps,
+  },
+  (t) => [index().on(t.organiserId)],
+);
 
 /** People who can sign in to the organiser portal for an organiser. One organiser per person. */
 export const organiserMembers = pgTable(
@@ -354,6 +389,80 @@ export const payments = pgTable(
     ...timestamps,
   },
   (t) => [index().on(t.bookingId), index().on(t.providerOrderId)],
+);
+
+/**
+ * A traveller asks to cancel a confirmed booking; a Compass admin makes the final call.
+ * The refund is quoted from the booking's rules on the day of the request, and the admin can
+ * approve it as quoted or with a different amount (never more than was paid).
+ */
+export const cancellationRequests = pgTable(
+  'cancellation_requests',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    bookingId: text()
+      .notNull()
+      .references(() => bookings.id, { onDelete: 'cascade' }),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    reason: text(),
+    status: text({ enum: ['pending', 'approved', 'rejected', 'withdrawn'] }).notNull().default('pending'),
+    /** Amount paid when the request was made, and the refund the booking's rules give on that day. */
+    paidAtRequest: integer().notNull(),
+    refundPercent: integer().notNull(),
+    refundQuote: integer().notNull(),
+    /** What the admin approved; may differ from the quote. */
+    refundAmount: integer(),
+    /** Shown to the traveller: why it was rejected, or a note on the refund. */
+    adminNote: text(),
+    decidedBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    decidedAt: timestamp({ withTimezone: true }),
+    ...timestamps,
+  },
+  (t) => [index().on(t.bookingId), index().on(t.status, t.createdAt)],
+);
+
+/* ───────────────────────────── Support ───────────────────────────── */
+
+export const supportTicketSeq = pgSequence('support_ticket_seq', { startWith: 1001 });
+
+export const SUPPORT_TOPICS = ['booking', 'payment', 'refund', 'trip', 'account', 'other'] as const;
+
+/** A traveller's question or problem for the Compass team, answered from the admin panel. */
+export const supportTickets = pgTable(
+  'support_tickets',
+  {
+    /** "HELP-1001" */
+    id: text().primaryKey(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    bookingId: text().references(() => bookings.id, { onDelete: 'set null' }),
+    topic: text({ enum: SUPPORT_TOPICS }).notNull(),
+    subject: text().notNull(),
+    /** open: waiting for Compass · answered: Compass replied · closed */
+    status: text({ enum: ['open', 'answered', 'closed'] }).notNull().default('open'),
+    ...timestamps,
+    updatedAt: timestamp({ withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index().on(t.userId), index().on(t.status, t.updatedAt)],
+);
+
+export const supportMessages = pgTable(
+  'support_messages',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    ticketId: text()
+      .notNull()
+      .references(() => supportTickets.id, { onDelete: 'cascade' }),
+    authorId: uuid().references(() => users.id, { onDelete: 'set null' }),
+    /** True when written by the Compass team. */
+    fromStaff: boolean().notNull().default(false),
+    body: text().notNull(),
+    ...timestamps,
+  },
+  (t) => [index().on(t.ticketId, t.createdAt)],
 );
 
 /* ───────────────────────────── Reviews ───────────────────────────── */

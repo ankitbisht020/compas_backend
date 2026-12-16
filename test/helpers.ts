@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.ts';
 import type { AppContext } from '../src/context.ts';
 import { openDatabase } from '../src/db/client.ts';
 import { seed } from '../src/db/seed.ts';
+import { DEMO_ADMIN_PHONE } from '../src/db/seed-partner.ts';
 import { clock } from '../src/lib/clock.ts';
 import { mockPayments } from '../src/services/payments.ts';
 import type { SmsProvider } from '../src/services/sms.ts';
@@ -39,8 +40,10 @@ export async function setup() {
   };
   // Uploaded files go to a throwaway folder, not the real uploads/.
   const uploads = mkdtempSync(join(tmpdir(), 'compass-uploads-'));
+  const privateDir = mkdtempSync(join(tmpdir(), 'compass-private-'));
   const ctx: AppContext = {
-    config: loadConfig({ NODE_ENV: 'test', UPLOADS_DIR: uploads }),
+    // Under a dot folder, like the real .data/private, so file serving is tested the same way.
+    config: loadConfig({ NODE_ENV: 'test', UPLOADS_DIR: uploads, PRIVATE_DIR: join(privateDir, '.data', 'private') }),
     db: database.db,
     log: pino({ level: 'silent' }),
     sms,
@@ -61,9 +64,26 @@ export async function setup() {
     };
   }
 
+  /** The demo admin's Authorization header; signed in once per test (codes can't be resent within 30 s). */
+  let adminAuth: Record<string, string> | undefined;
+  async function admin() {
+    adminAuth ??= (await signIn(DEMO_ADMIN_PHONE)).auth;
+    return adminAuth;
+  }
+
+  /** A traveller asks to cancel and the admin approves the refund as quoted. Returns the booking. */
+  async function cancelBooking(code: string, auth: Record<string, string>) {
+    await api.post(`/v1/bookings/${code}/cancel`).set(auth).send({}).expect(200);
+    const pending = await api.get('/v1/admin/cancellations?status=pending').set(await admin()).expect(200);
+    const request = (pending.body.requests as { id: string; booking: { id: string } }[]).find((r) => r.booking.id === code)!;
+    await api.post(`/v1/admin/cancellations/${request.id}/approve`).set(await admin()).send({}).expect(200);
+    return (await api.get(`/v1/bookings/${code}`).set(auth).expect(200)).body.booking;
+  }
+
   const close = async () => {
     await database.close();
     rmSync(uploads, { recursive: true, force: true });
+    rmSync(privateDir, { recursive: true, force: true });
   };
-  return { api, ctx, sent, signIn, close };
+  return { api, ctx, sent, signIn, admin, cancelBooking, close };
 }

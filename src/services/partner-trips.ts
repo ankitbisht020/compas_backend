@@ -301,6 +301,16 @@ export async function updateTrip(ctx: AppContext, organiserId: string, tripId: s
 export async function submitTrip(ctx: AppContext, organiserId: string, tripId: string) {
   const trip = await ownTrip(ctx.db, organiserId, tripId);
   if (trip.status === 'published') return getPartnerTrip(ctx, organiserId, tripId);
+  const org = await getOrganiserRow(ctx, organiserId);
+  if (org.applicationStatus !== 'approved') {
+    throw new ApiError(
+      403,
+      'application_not_approved',
+      org.applicationStatus === 'submitted'
+        ? 'Compass is still checking your business documents. You can submit trips once your application is approved.'
+        : 'Add your business documents and submit your application first. Trips go live once Compass approves it.',
+    );
+  }
   const [photos] = await ctx.db.select({ n: count() }).from(tripPhotos).where(eq(tripPhotos.tripId, tripId));
   const deps = await ctx.db.select().from(departures).where(eq(departures.tripId, tripId));
   const missing = missingForSubmit(trip, photos?.n ?? 0, deps);

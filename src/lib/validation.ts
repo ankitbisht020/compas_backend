@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CATEGORY_IDS, GENDERS, PAYMENT_METHODS } from '../db/schema.ts';
+import { CATEGORY_IDS, GENDERS, ORGANISER_DOCUMENT_KINDS, PAYMENT_METHODS, SUPPORT_TOPICS } from '../db/schema.ts';
 import { MAX_SEATS_PER_BOOKING } from '../domain/pricing.ts';
 import { TRIP_SORTS } from '../services/catalog.ts';
 import { todayIso } from './clock.ts';
@@ -199,3 +199,39 @@ export const photoOrderBody = z.object({ ids: z.array(z.uuid()).min(1).max(10) }
 export const departuresQuery = z.object({ when: z.enum(['upcoming', 'past']).default('upcoming') });
 
 export const payoutPreviewQuery = z.object({ price: z.coerce.number().int().min(0).max(500000) });
+
+/* ───────────────────────────── Organiser application ───────────────────────────── */
+
+export const documentKindBody = z.object({ kind: z.enum(ORGANISER_DOCUMENT_KINDS, { error: 'Choose which document this is.' }) });
+
+/* ───────────────────────────── Cancellation and help ───────────────────────────── */
+
+export const cancellationRequestBody = z.object({
+  reason: z.string().trim().max(500).optional().transform((v) => v || undefined),
+});
+
+export const supportTicketBody = z.object({
+  topic: z.enum(SUPPORT_TOPICS),
+  subject: z.string().trim().min(3, 'Add a short subject.').max(100),
+  message: z.string().trim().min(5, 'Tell us a little more.').max(2000),
+  bookingId: z.string().trim().max(20).optional().transform((v) => v || undefined),
+});
+
+export const supportReplyBody = z.object({ body: z.string().trim().min(1, 'Write a message.').max(2000) });
+
+/* ───────────────────────────── Admin ───────────────────────────── */
+
+/** A reason shown to the organiser or traveller when something is rejected. */
+export const rejectBody = z.object({ note: z.string().trim().min(5, 'Say why, so they know what to fix.').max(1000) });
+
+export const approveCancellationBody = z.object({
+  refundAmount: z.number().int().min(0).max(1_000_000).optional(),
+  note: z.string().trim().max(1000).optional().transform((v) => v || undefined),
+});
+
+export const customCancellationBody = z.object({ customCancellation: z.boolean() });
+
+export const adminOrganisersQuery = z.object({ status: z.enum(['draft', 'submitted', 'approved', 'rejected']).optional() });
+export const adminTripsQuery = z.object({ status: z.enum(['in_review', 'published', 'draft']).default('in_review') });
+export const adminCancellationsQuery = z.object({ status: z.enum(['pending', 'approved', 'rejected', 'withdrawn']).optional() });
+export const adminTicketsQuery = z.object({ status: z.enum(['open', 'answered', 'closed']).optional() });

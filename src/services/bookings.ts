@@ -5,6 +5,7 @@ import {
   bookingCodeSeq,
   bookingTravellers,
   bookings,
+  cancellationRequests,
   departures,
   organisers,
   payments,
@@ -43,7 +44,7 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
   if (rows.length === 0) return [];
   const ids = rows.map((b) => b.id);
   const tripIds = [...new Set(rows.map((b) => b.tripId))];
-  const [tripRows, depRows, travellerRows, paymentRows, reviewRows, covers] = await Promise.all([
+  const [tripRows, depRows, travellerRows, paymentRows, reviewRows, covers, requestRows] = await Promise.all([
     ctx.db
       .select({ trip: trips, organiser: organisers })
       .from(trips)
@@ -58,6 +59,11 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
       .orderBy(asc(payments.paidAt)),
     ctx.db.select().from(reviews).where(inArray(reviews.bookingId, ids)),
     coverPhotos(ctx, tripIds),
+    ctx.db
+      .select()
+      .from(cancellationRequests)
+      .where(inArray(cancellationRequests.bookingId, ids))
+      .orderBy(desc(cancellationRequests.createdAt)),
   ]);
   const tripById = new Map(tripRows.map((r) => [r.trip.id, r]));
   const depById = new Map(depRows.map((d) => [d.id, d]));
@@ -77,6 +83,8 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
     // The organiser names the leader any time; travellers see them 48 hours before departure.
     const leaderFrom = addDaysIso(start, -2);
     const review = reviewRows.find((r) => r.bookingId === b.id);
+    // The newest request; withdrawn ones no longer matter to the traveller.
+    const request = requestRows.find((r) => r.bookingId === b.id && r.status !== 'withdrawn');
     return {
       id: b.id,
       status: b.status,
@@ -124,6 +132,8 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
         groupChatUrl: confirmed && !isPast ? (dep.groupChatUrl ?? undefined) : undefined,
       },
       review: review ? toReviewDto(review) : undefined,
+      /** The traveller's latest cancellation request, waiting for or decided by Compass. */
+      cancellationRequest: request ? toCancellationRequestDto(request) : undefined,
       /** The refund rules this booking follows (the trip's when it was booked). */
       cancellation: rules,
       summary: {
@@ -135,12 +145,32 @@ async function loadBookingDtos(ctx: AppContext, rows: BookingRow[]) {
         refundIfCancelledNow: refundAmount(paidTotal, tier.percent),
         isPast,
         canReview: confirmed && isPast && !review,
+        canRequestCancellation: confirmed && start > today && request?.status !== 'pending',
       },
     };
   });
 }
 
 export type BookingDto = Awaited<ReturnType<typeof loadBookingDtos>>[number];
+
+type CancellationRequestRow = typeof cancellationRequests.$inferSelect;
+
+export function toCancellationRequestDto(r: CancellationRequestRow) {
+  return {
+    id: r.id,
+    status: r.status,
+    reason: r.reason ?? undefined,
+    requestedAt: r.createdAt.toISOString(),
+    paidAtRequest: r.paidAtRequest,
+    refundPercent: r.refundPercent,
+    /** What the booking's refund rules give on the day of the request. */
+    refundQuote: r.refundQuote,
+    /** What Compass approved, once approved. */
+    refundAmount: r.refundAmount ?? undefined,
+    adminNote: r.adminNote ?? undefined,
+    decidedAt: r.decidedAt?.toISOString(),
+  };
+}
 
 export async function listMyBookings(ctx: AppContext, userId: string) {
   const rows = await ctx.db
@@ -350,6 +380,9 @@ export async function startPayment(ctx: AppContext, userId: string, code: string
   const due = amountDue(booking, await paidSoFar(ctx.db, booking.id));
   if (!due) throw conflict('booking_closed', 'This booking is no longer active.');
   if (due.amount === 0) throw conflict('nothing_due', 'This booking is fully paid.');
+  if (await pendingRequest(ctx.db, booking.id)) {
+    throw conflict('cancellation_pending', 'You asked to cancel this booking, so no more payments are needed while Compass reviews it.');
+  }
   if (booking.status === 'confirmed') {
     const [dep] = await ctx.db.select().from(departures).where(eq(departures.id, booking.departureId)).limit(1);
     if (dep && dep.startDate <= todayIso()) {
@@ -477,8 +510,21 @@ async function refundPayments(ctx: AppContext, paid: PaymentRow[], amount: numbe
   }
 }
 
-export async function cancelBooking(ctx: AppContext, userId: string, code: string) {
-  const { refund, paid } = await ctx.db.transaction(async (tx) => {
+async function pendingRequest(db: AppContext['db'] | Tx, bookingId: string) {
+  const [row] = await db
+    .select()
+    .from(cancellationRequests)
+    .where(and(eq(cancellationRequests.bookingId, bookingId), eq(cancellationRequests.status, 'pending')))
+    .limit(1);
+  return row;
+}
+
+/**
+ * The traveller asks to cancel. Nothing is cancelled or refunded yet: the refund is quoted from
+ * the booking's rules today, and a Compass admin approves or rejects the request.
+ */
+export async function requestCancellation(ctx: AppContext, userId: string, code: string, reason?: string) {
+  await ctx.db.transaction(async (tx) => {
     const [booking] = await tx
       .select()
       .from(bookings)
@@ -486,18 +532,66 @@ export async function cancelBooking(ctx: AppContext, userId: string, code: strin
       .for('update');
     if (!booking) throw notFound('That booking');
     if (booking.status !== 'confirmed') throw conflict('booking_closed', 'This booking is already cancelled.');
+    const [departure] = await tx.select().from(departures).where(eq(departures.id, booking.departureId)).limit(1);
+    if (!departure || departure.startDate <= todayIso()) {
+      throw conflict('departure_started', 'This trip has already started. Contact Compass support for help.');
+    }
+    if (await pendingRequest(tx, booking.id)) {
+      throw conflict('cancellation_pending', 'You have already asked to cancel this booking. Compass will get back to you soon.');
+    }
+    const paidTotal = await paidSoFar(tx, booking.id);
+    const rules = booking.refundRules ?? STANDARD_REFUND_RULES;
+    const percent = refundTierOn(departure.startDate, todayIso(), rules).percent;
+    await tx.insert(cancellationRequests).values({
+      bookingId: booking.id,
+      userId,
+      reason: reason || null,
+      paidAtRequest: paidTotal,
+      refundPercent: percent,
+      refundQuote: refundAmount(paidTotal, percent),
+      createdAt: clock.now(),
+    });
+  });
+  return getMyBooking(ctx, userId, code);
+}
+
+/** The traveller changes their mind before Compass decides. */
+export async function withdrawCancellation(ctx: AppContext, userId: string, code: string) {
+  const booking = await ownBookingRow(ctx, userId, code);
+  const request = await pendingRequest(ctx.db, booking.id);
+  if (!request) throw conflict('no_pending_request', 'There is no cancellation request to withdraw.');
+  await ctx.db
+    .update(cancellationRequests)
+    .set({ status: 'withdrawn', decidedAt: clock.now() })
+    .where(and(eq(cancellationRequests.id, request.id), eq(cancellationRequests.status, 'pending')));
+  return getMyBooking(ctx, userId, code);
+}
+
+/**
+ * Admin: approve a cancellation request. Cancels the booking, frees its seats and refunds
+ * `refundAmount` (the quote unless the admin chose another amount, never more than was paid).
+ */
+export async function approveCancellation(
+  ctx: AppContext,
+  adminId: string,
+  requestId: string,
+  input: { refundAmount?: number; note?: string },
+) {
+  const { refund, paid } = await ctx.db.transaction(async (tx) => {
+    const [request] = await tx.select().from(cancellationRequests).where(eq(cancellationRequests.id, requestId)).for('update');
+    if (!request) throw notFound('That cancellation request');
+    if (request.status !== 'pending') throw conflict('request_decided', 'This request has already been dealt with.');
+    const [booking] = await tx.select().from(bookings).where(eq(bookings.id, request.bookingId)).for('update');
+    if (!booking || booking.status !== 'confirmed') throw conflict('booking_closed', 'This booking is no longer active.');
 
     const { departure } = await lockDeparture(tx, booking.departureId);
-    if (departure.startDate <= todayIso()) {
-      throw conflict('departure_started', 'This trip has already started, so it can no longer be cancelled here.');
-    }
     const paidRows = await tx
       .select()
       .from(payments)
       .where(and(eq(payments.bookingId, booking.id), eq(payments.status, 'paid')));
     const paidTotal = paidRows.reduce((sum, p) => sum + p.amount, 0);
-    const rules = booking.refundRules ?? STANDARD_REFUND_RULES;
-    const amount = refundAmount(paidTotal, refundTierOn(departure.startDate, todayIso(), rules).percent);
+    const amount = input.refundAmount ?? Math.min(request.refundQuote, paidTotal);
+    if (amount > paidTotal) throw badRequest(`The refund can’t be more than the ₹${paidTotal} paid.`);
 
     await tx
       .update(bookings)
@@ -507,11 +601,24 @@ export async function cancelBooking(ctx: AppContext, userId: string, code: strin
       .update(departures)
       .set({ seatsTaken: sql`greatest(${departures.seatsTaken} - ${booking.seats}, 0)` })
       .where(eq(departures.id, departure.id));
+    await tx
+      .update(cancellationRequests)
+      .set({ status: 'approved', refundAmount: amount, adminNote: input.note || null, decidedBy: adminId, decidedAt: clock.now() })
+      .where(eq(cancellationRequests.id, request.id));
     return { refund: amount, paid: paidRows };
   });
 
   if (refund > 0) await refundPayments(ctx, paid, refund);
-  return getMyBooking(ctx, userId, code);
+}
+
+/** Admin: keep the booking, and tell the traveller why. */
+export async function rejectCancellation(ctx: AppContext, adminId: string, requestId: string, note: string) {
+  const [row] = await ctx.db
+    .update(cancellationRequests)
+    .set({ status: 'rejected', adminNote: note, decidedBy: adminId, decidedAt: clock.now() })
+    .where(and(eq(cancellationRequests.id, requestId), eq(cancellationRequests.status, 'pending')))
+    .returning({ id: cancellationRequests.id });
+  if (!row) throw conflict('request_decided', 'This request has already been dealt with, or doesn’t exist.');
 }
 
 /* ───────────────────────────── Reviews ───────────────────────────── */

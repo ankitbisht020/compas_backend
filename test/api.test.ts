@@ -316,13 +316,53 @@ describe('booking', () => {
     expect(res.body.error.code).toBe('full_payment_required');
   });
 
-  it('cancels with the refund tier that applies today and frees the seats', async () => {
+  it('asks Compass to cancel, quoting the refund tier that applies today', async () => {
     const { auth } = await t.signIn(DEMO_PHONE);
     // Kedarkantha leaves 8 Jan; on 10 Dec that is 29 days out → 70% of ₹9,999.
-    const res = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
-    expect(res.body.booking).toMatchObject({ status: 'cancelled', refund: 6999, cancelledBy: 'traveller' });
+    const res = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).send({ reason: 'Exams moved' }).expect(200);
+    expect(res.body.booking).toMatchObject({
+      status: 'confirmed',
+      cancellationRequest: { status: 'pending', refundPercent: 70, refundQuote: 6999, reason: 'Exams moved' },
+      summary: { canRequestCancellation: false },
+    });
+    expect(await seatsLeft('kedarkantha', 'kd-0108')).toBe(14); // nothing changes until Compass decides
+    const twice = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+    expect(twice.body.error.code).toBe('cancellation_pending');
+
+    // Withdrawn, then asked again.
+    const withdrawn = await t.api.delete('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    expect(withdrawn.body.booking.cancellationRequest).toBeUndefined();
+    await t.api.delete('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+
+    const booking = await t.cancelBooking('CMP-24602', auth);
+    expect(booking).toMatchObject({ status: 'cancelled', refund: 6999, cancelledBy: 'traveller', cancellationRequest: { status: 'approved', refundAmount: 6999 } });
     expect(await seatsLeft('kedarkantha', 'kd-0108')).toBe(15);
     await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+  });
+
+  it('lets the admin refund another amount or reject the request', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).send({}).expect(200);
+    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).send({}).expect(200);
+    await t.api.get('/v1/admin/cancellations').set(auth).expect(403); // travellers can't decide
+
+    const admin = await t.admin();
+    const pending = (await t.api.get('/v1/admin/cancellations?status=pending').set(admin).expect(200)).body.requests;
+    expect(pending).toHaveLength(2);
+    expect(pending[0]).toMatchObject({ traveller: { phone: DEMO_PHONE }, organiser: { name: expect.any(String) } });
+    const byCode = (code: string) => pending.find((r: { booking: { id: string } }) => r.booking.id === code).id as string;
+
+    await t.api.post(`/v1/admin/cancellations/${byCode('CMP-24817')}/reject`).set(admin).send({ note: 'no' }).expect(400); // too short
+    await t.api.post(`/v1/admin/cancellations/${byCode('CMP-24817')}/reject`).set(admin).send({ note: 'The trip leaves in 8 days; call us to move dates instead.' }).expect(200);
+    const kept = (await t.api.get('/v1/bookings/CMP-24817').set(auth)).body.booking;
+    expect(kept).toMatchObject({ status: 'confirmed', cancellationRequest: { status: 'rejected', adminNote: expect.stringContaining('move dates') } });
+    expect(kept.summary.canRequestCancellation).toBe(true); // they may ask again
+
+    const id = byCode('CMP-24602');
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({ refundAmount: 999999 }).expect(400);
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({ refundAmount: 9999, note: 'Full refund as a goodwill gesture.' }).expect(200);
+    expect((await t.api.get('/v1/bookings/CMP-24602').set(auth)).body.booking).toMatchObject({ status: 'cancelled', refund: 9999 });
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({}).expect(409);
   });
 
   it("hides other travellers' bookings", async () => {
@@ -338,8 +378,8 @@ describe('account deletion', () => {
     const blocked = await t.api.delete('/v1/me').set(auth).expect(409);
     expect(blocked.body.error.code).toBe('has_upcoming_trips');
 
-    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(200);
-    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    await t.cancelBooking('CMP-24817', auth);
+    await t.cancelBooking('CMP-24602', auth);
     await t.api.delete('/v1/me').set(auth).expect(204);
     await t.api.post('/v1/auth/refresh').send({ refreshToken }).expect(401);
 
@@ -404,12 +444,48 @@ describe('reviews', () => {
   it('keeps reviews but drops the author when the account is deleted', async () => {
     const { auth } = await t.signIn(DEMO_PHONE);
     await t.api.post('/v1/bookings/CMP-24410/review').set(auth).send({ rating: 5, body: 'Loved it' }).expect(201);
-    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(200);
-    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    await t.cancelBooking('CMP-24817', auth);
+    await t.cancelBooking('CMP-24602', auth);
     await t.api.delete('/v1/me').set(auth).expect(204);
     const page = (await t.api.get('/v1/trips/triund/reviews').expect(200)).body;
     expect(page.reviews[0]).toMatchObject({ authorName: 'Former traveller', body: 'Loved it' });
     expect(page.reviews[0].authorCity).toBeUndefined();
+  });
+});
+
+describe('help requests', () => {
+  it('lets a traveller write to Compass and get answers', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    await t.api.post('/v1/me/support').set(auth).send({ topic: 'refund', subject: 'Hi', message: 'x' }).expect(400);
+    await t.api.post('/v1/me/support').set(auth).send({ topic: 'booking', subject: 'Pickup point', message: 'Where exactly?', bookingId: 'CMP-99999' }).expect(404);
+    const created = await t.api
+      .post('/v1/me/support')
+      .set(auth)
+      .send({ topic: 'booking', subject: 'Pickup point', message: 'Where exactly is the pickup in Majnu ka Tilla?', bookingId: 'CMP-24817' })
+      .expect(201);
+    const id = created.body.ticket.id as string;
+    expect(id).toMatch(/^HELP-\d+$/);
+    expect(created.body.ticket).toMatchObject({ status: 'open', bookingId: 'CMP-24817', messages: [{ fromStaff: false }] });
+
+    const admin = await t.admin();
+    expect((await t.api.get('/v1/admin/summary').set(admin)).body.openHelp).toBe(1);
+    const seen = (await t.api.get(`/v1/admin/support/${id}`).set(admin).expect(200)).body.ticket;
+    expect(seen).toMatchObject({ user: { phone: DEMO_PHONE }, booking: { id: 'CMP-24817' } });
+    advanceMinutes(1);
+    await t.api.post(`/v1/admin/support/${id}/messages`).set(admin).send({ body: 'Gate 2 of the Majnu ka Tilla bus stand, 8:30 pm.' }).expect(201);
+
+    const answered = (await t.api.get(`/v1/me/support/${id}`).set(auth).expect(200)).body.ticket;
+    expect(answered.status).toBe('answered');
+    expect(answered.messages.map((m: { fromStaff: boolean }) => m.fromStaff)).toEqual([false, true]);
+    advanceMinutes(1);
+    const reply = await t.api.post(`/v1/me/support/${id}/messages`).set(auth).send({ body: 'Thanks!' }).expect(201);
+    expect(reply.body.ticket.status).toBe('open');
+    await t.api.post(`/v1/admin/support/${id}/close`).set(admin).expect(200);
+    expect((await t.api.get('/v1/me/support').set(auth)).body.tickets[0]).toMatchObject({ id, status: 'closed', lastMessage: { body: 'Thanks!' } });
+
+    const stranger = await t.signIn('9000000060');
+    await t.api.get(`/v1/me/support/${id}`).set(stranger.auth).expect(404);
+    await t.api.get('/v1/admin/support').set(stranger.auth).expect(403);
   });
 });
 

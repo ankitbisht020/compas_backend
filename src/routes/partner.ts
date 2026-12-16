@@ -2,9 +2,11 @@ import { Router, type RequestHandler } from 'express';
 import type { AppContext } from '../context.ts';
 import { currentUserId, requireAuth } from '../lib/auth.ts';
 import { currentOrganiserId, requirePartner } from '../lib/partner.ts';
+import { documentUpload } from '../lib/private-files.ts';
 import { imageUpload } from '../lib/uploads.ts';
 import {
   departureBody,
+  documentKindBody,
   departureUpdateBody,
   departuresQuery,
   leaderBody,
@@ -16,6 +18,7 @@ import {
   tripBody,
 } from '../lib/validation.ts';
 import { getPartnerMe, signUpPartner } from '../services/partner-account.ts';
+import { addDocument, documentFile, getApplication, removeDocument, submitApplication } from '../services/partner-application.ts';
 import { getManifest, getOverview, listPartnerDepartures, manifestCsv, setDepartureLeader } from '../services/partner-departures.ts';
 import {
   addDeparture,
@@ -33,6 +36,20 @@ import {
   updateDeparture,
   updateTrip,
 } from '../services/partner-trips.ts';
+
+/** Streams a private document so the browser shows it (PDFs and images open in a tab). Never cached. */
+export function sendDocument(res: Parameters<RequestHandler>[1], doc: { file: string; fileName: string; mimeType: string }) {
+  res.setHeader('Content-Type', doc.mimeType);
+  res.setHeader('Content-Disposition', `inline; filename="${doc.fileName.replace(/"/g, '')}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  // The private folder lives under .data, which `send` refuses by default; the path was built
+  // and checked by privatePath, so dot folders in it are expected.
+  res.sendFile(doc.file, { dotfiles: 'allow' }, (err) => {
+    if (!err || res.headersSent) return;
+    res.removeHeader('Content-Disposition');
+    res.status(404).json({ error: { code: 'not_found', message: 'That file is no longer available.' } });
+  });
+}
 
 /** Up to 10 photos of 10 MB each, kept in memory and re-encoded before anything is saved. */
 const photoUpload = imageUpload('photos', MAX_PHOTOS_PER_TRIP);
@@ -53,6 +70,24 @@ export function partnerRoutes(ctx: AppContext) {
 
   router.use(requirePartner(ctx));
   const org = (res: Parameters<RequestHandler>[1]) => currentOrganiserId(res);
+
+  /* Application: business documents, checked by Compass before trips go live */
+  router.get('/application', async (_req, res) => {
+    res.json(await getApplication(ctx, org(res)));
+  });
+  router.post('/application/documents', documentUpload(), async (req, res) => {
+    const { kind } = documentKindBody.parse(req.body);
+    res.status(201).json(await addDocument(ctx, org(res), kind, req.file));
+  });
+  router.delete('/application/documents/:id', async (req, res) => {
+    res.json(await removeDocument(ctx, org(res), req.params.id));
+  });
+  router.get('/application/documents/:id/file', async (req, res) => {
+    sendDocument(res, await documentFile(ctx, req.params.id, org(res)));
+  });
+  router.post('/application/submit', async (_req, res) => {
+    res.json(await submitApplication(ctx, org(res)));
+  });
 
   router.get('/overview', async (_req, res) => {
     res.json(await getOverview(ctx, org(res)));

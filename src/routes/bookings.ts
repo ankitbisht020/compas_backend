@@ -1,17 +1,18 @@
 import { Router } from 'express';
 import type { AppContext } from '../context.ts';
 import { currentUserId, requireAuth } from '../lib/auth.ts';
-import { bookingBody, confirmPaymentBody, holdBody, reviewBody } from '../lib/validation.ts';
+import { bookingBody, cancellationRequestBody, confirmPaymentBody, holdBody, reviewBody } from '../lib/validation.ts';
 import {
-  cancelBooking,
   confirmPayment,
   createBooking,
   createHold,
   getMyBooking,
   listMyBookings,
   releaseHold,
+  requestCancellation,
   reviewBooking,
   startPayment,
+  withdrawCancellation,
 } from '../services/bookings.ts';
 
 /**
@@ -20,7 +21,8 @@ import {
  *   POST /bookings                   create the booking + a payment order for the deposit/full amount
  *   POST /payments/:id/confirm       after checkout succeeds; confirms the booking
  *   POST /bookings/:code/payments    new order for the balance (or to retry a failed payment)
- *   POST /bookings/:code/cancel      cancel with the refund tier that applies today
+ *   POST /bookings/:code/cancel      ask to cancel; the refund is quoted today and Compass approves it
+ *   DELETE /bookings/:code/cancel    withdraw that request before Compass decides
  *   POST /bookings/:code/review      rate the trip once it has finished
  */
 export function bookingRoutes(ctx: AppContext) {
@@ -56,7 +58,12 @@ export function bookingRoutes(ctx: AppContext) {
   });
 
   router.post('/bookings/:code/cancel', async (req, res) => {
-    res.json({ booking: await cancelBooking(ctx, currentUserId(res), req.params.code) });
+    const { reason } = cancellationRequestBody.parse(req.body ?? {});
+    res.json({ booking: await requestCancellation(ctx, currentUserId(res), req.params.code, reason) });
+  });
+
+  router.delete('/bookings/:code/cancel', async (req, res) => {
+    res.json({ booking: await withdrawCancellation(ctx, currentUserId(res), req.params.code) });
   });
 
   router.post('/bookings/:code/review', async (req, res) => {
