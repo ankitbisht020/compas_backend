@@ -35,7 +35,8 @@ export function toOrganiserDto(o: OrganiserRow) {
   };
 }
 
-export type DepartureDto = { id: string; start: string; seatsLeft: number; price: number };
+/** `going`: seats on confirmed bookings, shown to everyone; who they are needs sign-in. */
+export type DepartureDto = { id: string; start: string; seatsLeft: number; going: number; price: number };
 export type PhotoDto = { url: string; caption?: string; credit?: string };
 type TripExtras = { photos: PhotoDto[]; rating: number; reviewCount: number };
 
@@ -174,6 +175,7 @@ async function upcomingDepartures(db: Db, tripIds: string[]) {
       start: departures.startDate,
       price: departures.price,
       seatsLeft: sql<number>`greatest(${departures.capacity} - ${departures.seatsTaken} - coalesce(${held.seats}, 0), 0)::int`,
+      going: departures.seatsTaken,
     })
     .from(departures)
     .leftJoin(held, eq(held.departureId, departures.id))

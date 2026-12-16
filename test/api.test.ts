@@ -1,4 +1,5 @@
 import { eq } from 'drizzle-orm';
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { legalDocuments } from '../src/db/schema.ts';
 import { seedContent } from '../src/db/seed.ts';
@@ -27,9 +28,9 @@ describe('catalogue', () => {
     const kasol = res.body.trips.find((trip: { id: string }) => trip.id === 'kasol-kheerganga');
     expect(kasol.organiser.name).toBe('Parvati Trails');
     expect(kasol.departures).toEqual([
-      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, price: 7999 },
-      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, price: 7999 },
-      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, price: 7999 },
+      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, going: 14, price: 7999 },
+      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, going: 9, price: 7999 },
+      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, going: 20, price: 7999 },
     ]);
   });
 
@@ -369,6 +370,66 @@ describe('booking', () => {
     const { auth } = await t.signIn('9000000019');
     await t.api.get('/v1/bookings/CMP-24817').set(auth).expect(404);
     await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(404);
+  });
+});
+
+describe("who's going", () => {
+  const goingOn = async (tripId: string, departureId: string) => {
+    const res = await t.api.get(`/v1/trips/${tripId}`).expect(200);
+    return (res.body.trip.departures as { id: string; going: number }[]).find((d) => d.id === departureId)?.going;
+  };
+
+  /** Books and pays for `travellers` on kk-1225 as `phone`. */
+  async function book(phone: string, travellers: ReturnType<typeof traveller>[]) {
+    const { auth } = await t.signIn(phone);
+    const hold = await t.api.post('/v1/holds').set(auth).send({ departureId: 'kk-1225', seats: travellers.length }).expect(201);
+    const created = await t.api.post('/v1/bookings').set(auth).send({ holdId: hold.body.hold.id, payMode: 'full', travellers }).expect(201);
+    await t.api.post(`/v1/payments/${created.body.payment.id}/confirm`).set(auth).send({}).expect(200);
+    return auth;
+  }
+
+  it('shows signed-in travellers short names, ages, genders and photos, but nothing private', async () => {
+    const before = await goingOn('kasol-kheerganga', 'kk-1225');
+    const booker = await book('9000000020', [traveller('Ishita Kapoor Rao', true), traveller('Friend One')]);
+    expect(await goingOn('kasol-kheerganga', 'kk-1225')).toBe(before! + 2);
+
+    const photo = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#3366ff' } }).png().toBuffer();
+    const avatar = await t.api.put('/v1/me/avatar').set(booker).attach('photo', photo, 'me.png').expect(200);
+
+    // Anyone signed in can look, booked or not.
+    const { auth: stranger } = await t.signIn('9000000021');
+    const seen = await t.api.get('/v1/departures/kk-1225/travellers').set(stranger).expect(200);
+    const list = seen.body.travellers as Record<string, unknown>[];
+    expect(list).toHaveLength(before! + 2);
+    expect(list.find((x) => x.name === 'Ishita R.')).toMatchObject({
+      age: 28,
+      gender: 'Female',
+      avatarUrl: avatar.body.user.avatarUrl,
+      you: false,
+      withYou: false,
+    });
+    // The friend has no account, so no photo.
+    expect(list.find((x) => x.name === 'Friend O.')?.avatarUrl).toBeUndefined();
+    for (const person of list) {
+      expect(Object.keys(person).sort()).toEqual(['age', 'gender', 'id', 'name', 'withYou', 'you'].concat(person.avatarUrl ? ['avatarUrl'] : []).sort());
+    }
+
+    // The booker sees their own group first.
+    const own = await t.api.get('/v1/departures/kk-1225/travellers').set(booker).expect(200);
+    expect(own.body.travellers.slice(0, 2)).toMatchObject([
+      { name: 'Ishita R.', you: true, withYou: true },
+      { name: 'Friend O.', you: false, withYou: true },
+    ]);
+  });
+
+  it('needs sign-in, and leaves out cancelled bookings and unknown departures', async () => {
+    await t.api.get('/v1/departures/kk-1225/travellers').expect(401);
+    const auth = await book('9000000022', [traveller('Leaving Soon', true)]);
+    const code = (await t.api.get('/v1/bookings').set(auth).expect(200)).body.bookings[0].id as string;
+    await t.cancelBooking(code, auth);
+    const res = await t.api.get('/v1/departures/kk-1225/travellers').set(auth).expect(200);
+    expect(res.body.travellers.map((x: { name: string }) => x.name)).not.toContain('Leaving S.');
+    await t.api.get('/v1/departures/nope/travellers').set(auth).expect(404);
   });
 });
 

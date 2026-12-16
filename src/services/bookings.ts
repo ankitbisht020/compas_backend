@@ -29,6 +29,7 @@ import {
 } from '../domain/pricing.ts';
 import { clock, secondsFromNow, todayIso } from '../lib/clock.ts';
 import { ApiError, badRequest, conflict, notFound } from '../lib/errors.ts';
+import { shortName } from '../lib/names.ts';
 import { coverPhotos, seatsLeft, toReviewDto } from './catalog.ts';
 
 type BookingRow = typeof bookings.$inferSelect;
@@ -622,13 +623,6 @@ export async function rejectCancellation(ctx: AppContext, adminId: string, reque
 }
 
 /* ───────────────────────────── Reviews ───────────────────────────── */
-
-/** "Aarav Mehta" → "Aarav M." */
-function shortName(name: string) {
-  const [first, ...rest] = name.trim().split(/\s+/);
-  const last = rest.at(-1);
-  return last ? `${first} ${last[0]!.toUpperCase()}.` : first!;
-}
 
 /** A traveller rates a trip they finished. One review per booking. */
 export async function reviewBooking(ctx: AppContext, userId: string, code: string, input: { rating: number; body?: string }) {

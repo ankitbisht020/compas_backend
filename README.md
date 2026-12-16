@@ -9,7 +9,7 @@ cancellation requests and help requests).
 ```bash
 npm install
 npm run dev        # http://localhost:4000, restarts on file changes
-npm test           # 52 tests, each file on its own in-memory Postgres
+npm test           # 54 tests, each file on its own in-memory Postgres
 npm run admin      # admin commands, see "Admin CLI" below
 npm run typecheck
 ```
@@ -96,9 +96,10 @@ Limits: one code per 30 s and 5 per hour per number, 5 wrong tries per code, cod
 | `GET /v1/categories` | |
 | `GET /v1/cities` | Pickup cities with their number of trips |
 | `GET /v1/trips` | `?q=&category=trek,snow&maxPrice=10000&from=Delhi&sort=recommended\|soonest\|price_low\|price_high\|rating&organiser=&limit=` |
-| `GET /v1/trips/:id` | Trip with organiser and upcoming departures (`seatsLeft` excludes seats others are holding) |
+| `GET /v1/trips/:id` | Trip with organiser and upcoming departures (`seatsLeft` excludes seats others are holding; `going` is seats on confirmed bookings) |
 | `GET /v1/trips/:id/reviews` | `{ rating, reviewCount, stars: [{ stars, count }], reviews }` |
 | `GET /v1/organisers/:id` | Organiser (with rating, based in, about) and their trips |
+| `GET /v1/departures/:id/travellers` | **Sign-in needed.** Who's going: everyone on confirmed bookings as `{ name: "Ananya N.", age, gender, avatarUrl?, you, withYou }`, the viewer's group first. Photos only for account holders; no phone numbers or full names |
 
 Ratings and review counts are worked out from the `reviews` table, never stored on the trip.
 
