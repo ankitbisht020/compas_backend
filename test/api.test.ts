@@ -1,6 +1,8 @@
 import { eq } from 'drizzle-orm';
+import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { legalDocuments } from '../src/db/schema.ts';
+import { seedContent } from '../src/db/seed.ts';
 import { DEMO_PHONE } from '../src/db/seed.ts';
 import { advanceMinutes, setNow, setup } from './helpers.ts';
 
@@ -26,9 +28,9 @@ describe('catalogue', () => {
     const kasol = res.body.trips.find((trip: { id: string }) => trip.id === 'kasol-kheerganga');
     expect(kasol.organiser.name).toBe('Parvati Trails');
     expect(kasol.departures).toEqual([
-      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, price: 7999 },
-      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, price: 7999 },
-      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, price: 7999 },
+      { id: 'kk-1218', start: '2026-12-18', seatsLeft: 6, going: 14, price: 7999 },
+      { id: 'kk-1225', start: '2026-12-25', seatsLeft: 11, going: 9, price: 7999 },
+      { id: 'kk-0101', start: '2027-01-01', seatsLeft: 0, going: 20, price: 7999 },
     ]);
   });
 
@@ -315,13 +317,53 @@ describe('booking', () => {
     expect(res.body.error.code).toBe('full_payment_required');
   });
 
-  it('cancels with the refund tier that applies today and frees the seats', async () => {
+  it('asks Compass to cancel, quoting the refund tier that applies today', async () => {
     const { auth } = await t.signIn(DEMO_PHONE);
     // Kedarkantha leaves 8 Jan; on 10 Dec that is 29 days out → 70% of ₹9,999.
-    const res = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
-    expect(res.body.booking).toMatchObject({ status: 'cancelled', refund: 6999, cancelledBy: 'traveller' });
+    const res = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).send({ reason: 'Exams moved' }).expect(200);
+    expect(res.body.booking).toMatchObject({
+      status: 'confirmed',
+      cancellationRequest: { status: 'pending', refundPercent: 70, refundQuote: 6999, reason: 'Exams moved' },
+      summary: { canRequestCancellation: false },
+    });
+    expect(await seatsLeft('kedarkantha', 'kd-0108')).toBe(14); // nothing changes until Compass decides
+    const twice = await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+    expect(twice.body.error.code).toBe('cancellation_pending');
+
+    // Withdrawn, then asked again.
+    const withdrawn = await t.api.delete('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    expect(withdrawn.body.booking.cancellationRequest).toBeUndefined();
+    await t.api.delete('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+
+    const booking = await t.cancelBooking('CMP-24602', auth);
+    expect(booking).toMatchObject({ status: 'cancelled', refund: 6999, cancelledBy: 'traveller', cancellationRequest: { status: 'approved', refundAmount: 6999 } });
     expect(await seatsLeft('kedarkantha', 'kd-0108')).toBe(15);
     await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(409);
+  });
+
+  it('lets the admin refund another amount or reject the request', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).send({}).expect(200);
+    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).send({}).expect(200);
+    await t.api.get('/v1/admin/cancellations').set(auth).expect(403); // travellers can't decide
+
+    const admin = await t.admin();
+    const pending = (await t.api.get('/v1/admin/cancellations?status=pending').set(admin).expect(200)).body.requests;
+    expect(pending).toHaveLength(2);
+    expect(pending[0]).toMatchObject({ traveller: { phone: DEMO_PHONE }, organiser: { name: expect.any(String) } });
+    const byCode = (code: string) => pending.find((r: { booking: { id: string } }) => r.booking.id === code).id as string;
+
+    await t.api.post(`/v1/admin/cancellations/${byCode('CMP-24817')}/reject`).set(admin).send({ note: 'no' }).expect(400); // too short
+    await t.api.post(`/v1/admin/cancellations/${byCode('CMP-24817')}/reject`).set(admin).send({ note: 'The trip leaves in 8 days; call us to move dates instead.' }).expect(200);
+    const kept = (await t.api.get('/v1/bookings/CMP-24817').set(auth)).body.booking;
+    expect(kept).toMatchObject({ status: 'confirmed', cancellationRequest: { status: 'rejected', adminNote: expect.stringContaining('move dates') } });
+    expect(kept.summary.canRequestCancellation).toBe(true); // they may ask again
+
+    const id = byCode('CMP-24602');
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({ refundAmount: 999999 }).expect(400);
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({ refundAmount: 9999, note: 'Full refund as a goodwill gesture.' }).expect(200);
+    expect((await t.api.get('/v1/bookings/CMP-24602').set(auth)).body.booking).toMatchObject({ status: 'cancelled', refund: 9999 });
+    await t.api.post(`/v1/admin/cancellations/${id}/approve`).set(admin).send({}).expect(409);
   });
 
   it("hides other travellers' bookings", async () => {
@@ -331,14 +373,74 @@ describe('booking', () => {
   });
 });
 
+describe("who's going", () => {
+  const goingOn = async (tripId: string, departureId: string) => {
+    const res = await t.api.get(`/v1/trips/${tripId}`).expect(200);
+    return (res.body.trip.departures as { id: string; going: number }[]).find((d) => d.id === departureId)?.going;
+  };
+
+  /** Books and pays for `travellers` on kk-1225 as `phone`. */
+  async function book(phone: string, travellers: ReturnType<typeof traveller>[]) {
+    const { auth } = await t.signIn(phone);
+    const hold = await t.api.post('/v1/holds').set(auth).send({ departureId: 'kk-1225', seats: travellers.length }).expect(201);
+    const created = await t.api.post('/v1/bookings').set(auth).send({ holdId: hold.body.hold.id, payMode: 'full', travellers }).expect(201);
+    await t.api.post(`/v1/payments/${created.body.payment.id}/confirm`).set(auth).send({}).expect(200);
+    return auth;
+  }
+
+  it('shows signed-in travellers short names, ages, genders and photos, but nothing private', async () => {
+    const before = await goingOn('kasol-kheerganga', 'kk-1225');
+    const booker = await book('9000000020', [traveller('Ishita Kapoor Rao', true), traveller('Friend One')]);
+    expect(await goingOn('kasol-kheerganga', 'kk-1225')).toBe(before! + 2);
+
+    const photo = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#3366ff' } }).png().toBuffer();
+    const avatar = await t.api.put('/v1/me/avatar').set(booker).attach('photo', photo, 'me.png').expect(200);
+
+    // Anyone signed in can look, booked or not.
+    const { auth: stranger } = await t.signIn('9000000021');
+    const seen = await t.api.get('/v1/departures/kk-1225/travellers').set(stranger).expect(200);
+    const list = seen.body.travellers as Record<string, unknown>[];
+    expect(list).toHaveLength(before! + 2);
+    expect(list.find((x) => x.name === 'Ishita R.')).toMatchObject({
+      age: 28,
+      gender: 'Female',
+      avatarUrl: avatar.body.user.avatarUrl,
+      you: false,
+      withYou: false,
+    });
+    // The friend has no account, so no photo.
+    expect(list.find((x) => x.name === 'Friend O.')?.avatarUrl).toBeUndefined();
+    for (const person of list) {
+      expect(Object.keys(person).sort()).toEqual(['age', 'gender', 'id', 'name', 'withYou', 'you'].concat(person.avatarUrl ? ['avatarUrl'] : []).sort());
+    }
+
+    // The booker sees their own group first.
+    const own = await t.api.get('/v1/departures/kk-1225/travellers').set(booker).expect(200);
+    expect(own.body.travellers.slice(0, 2)).toMatchObject([
+      { name: 'Ishita R.', you: true, withYou: true },
+      { name: 'Friend O.', you: false, withYou: true },
+    ]);
+  });
+
+  it('needs sign-in, and leaves out cancelled bookings and unknown departures', async () => {
+    await t.api.get('/v1/departures/kk-1225/travellers').expect(401);
+    const auth = await book('9000000022', [traveller('Leaving Soon', true)]);
+    const code = (await t.api.get('/v1/bookings').set(auth).expect(200)).body.bookings[0].id as string;
+    await t.cancelBooking(code, auth);
+    const res = await t.api.get('/v1/departures/kk-1225/travellers').set(auth).expect(200);
+    expect(res.body.travellers.map((x: { name: string }) => x.name)).not.toContain('Leaving S.');
+    await t.api.get('/v1/departures/nope/travellers').set(auth).expect(404);
+  });
+});
+
 describe('account deletion', () => {
   it('refuses while a trip is coming up, then wipes personal data and signs out', async () => {
     const { auth, refreshToken } = await t.signIn(DEMO_PHONE);
     const blocked = await t.api.delete('/v1/me').set(auth).expect(409);
     expect(blocked.body.error.code).toBe('has_upcoming_trips');
 
-    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(200);
-    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    await t.cancelBooking('CMP-24817', auth);
+    await t.cancelBooking('CMP-24602', auth);
     await t.api.delete('/v1/me').set(auth).expect(204);
     await t.api.post('/v1/auth/refresh').send({ refreshToken }).expect(401);
 
@@ -403,12 +505,48 @@ describe('reviews', () => {
   it('keeps reviews but drops the author when the account is deleted', async () => {
     const { auth } = await t.signIn(DEMO_PHONE);
     await t.api.post('/v1/bookings/CMP-24410/review').set(auth).send({ rating: 5, body: 'Loved it' }).expect(201);
-    await t.api.post('/v1/bookings/CMP-24817/cancel').set(auth).expect(200);
-    await t.api.post('/v1/bookings/CMP-24602/cancel').set(auth).expect(200);
+    await t.cancelBooking('CMP-24817', auth);
+    await t.cancelBooking('CMP-24602', auth);
     await t.api.delete('/v1/me').set(auth).expect(204);
     const page = (await t.api.get('/v1/trips/triund/reviews').expect(200)).body;
     expect(page.reviews[0]).toMatchObject({ authorName: 'Former traveller', body: 'Loved it' });
     expect(page.reviews[0].authorCity).toBeUndefined();
+  });
+});
+
+describe('help requests', () => {
+  it('lets a traveller write to Compass and get answers', async () => {
+    const { auth } = await t.signIn(DEMO_PHONE);
+    await t.api.post('/v1/me/support').set(auth).send({ topic: 'refund', subject: 'Hi', message: 'x' }).expect(400);
+    await t.api.post('/v1/me/support').set(auth).send({ topic: 'booking', subject: 'Pickup point', message: 'Where exactly?', bookingId: 'CMP-99999' }).expect(404);
+    const created = await t.api
+      .post('/v1/me/support')
+      .set(auth)
+      .send({ topic: 'booking', subject: 'Pickup point', message: 'Where exactly is the pickup in Majnu ka Tilla?', bookingId: 'CMP-24817' })
+      .expect(201);
+    const id = created.body.ticket.id as string;
+    expect(id).toMatch(/^HELP-\d+$/);
+    expect(created.body.ticket).toMatchObject({ status: 'open', bookingId: 'CMP-24817', messages: [{ fromStaff: false }] });
+
+    const admin = await t.admin();
+    expect((await t.api.get('/v1/admin/summary').set(admin)).body.openHelp).toBe(1);
+    const seen = (await t.api.get(`/v1/admin/support/${id}`).set(admin).expect(200)).body.ticket;
+    expect(seen).toMatchObject({ user: { phone: DEMO_PHONE }, booking: { id: 'CMP-24817' } });
+    advanceMinutes(1);
+    await t.api.post(`/v1/admin/support/${id}/messages`).set(admin).send({ body: 'Gate 2 of the Majnu ka Tilla bus stand, 8:30 pm.' }).expect(201);
+
+    const answered = (await t.api.get(`/v1/me/support/${id}`).set(auth).expect(200)).body.ticket;
+    expect(answered.status).toBe('answered');
+    expect(answered.messages.map((m: { fromStaff: boolean }) => m.fromStaff)).toEqual([false, true]);
+    advanceMinutes(1);
+    const reply = await t.api.post(`/v1/me/support/${id}/messages`).set(auth).send({ body: 'Thanks!' }).expect(201);
+    expect(reply.body.ticket.status).toBe('open');
+    await t.api.post(`/v1/admin/support/${id}/close`).set(admin).expect(200);
+    expect((await t.api.get('/v1/me/support').set(auth)).body.tickets[0]).toMatchObject({ id, status: 'closed', lastMessage: { body: 'Thanks!' } });
+
+    const stranger = await t.signIn('9000000060');
+    await t.api.get(`/v1/me/support/${id}`).set(stranger.auth).expect(404);
+    await t.api.get('/v1/admin/support').set(stranger.auth).expect(403);
   });
 });
 
@@ -478,7 +616,31 @@ describe('app content', () => {
     setNow(new Date('2027-01-01T09:00:00+05:30'));
     expect((await t.api.get('/v1/legal/terms')).body.document).toMatchObject({ version: 2, title: 'Terms of use (new)' });
     expect((await t.api.get('/v1/legal')).body.documents).toHaveLength(4);
-    expect(await t.ctx.db.select().from(legalDocuments)).toHaveLength(5);
+    expect(await t.ctx.db.select().from(legalDocuments)).toHaveLength(6);
+  });
+
+  it('keeps the organiser agreement out of the traveller list, with the real fees filled in', async () => {
+    setNow(new Date('2026-12-14T10:00:00+05:30'));
+    const travellerSlugs = (await t.api.get('/v1/legal').expect(200)).body.documents.map((d: { slug: string }) => d.slug);
+    expect(travellerSlugs).not.toContain('organiser-terms');
+    const organiser = (await t.api.get('/v1/legal?audience=organiser').expect(200)).body.documents;
+    expect(organiser).toEqual([expect.objectContaining({ slug: 'organiser-terms', title: 'Organiser agreement', effectiveFrom: '2026-12-14' })]);
+
+    const doc = JSON.stringify((await t.api.get('/v1/legal/organiser-terms').expect(200)).body.document);
+    expect(doc).not.toContain('{{');
+    expect(doc).toContain('commission of 12% of the price, plus 18% GST');
+    expect(doc).toContain('GST TCS of 0.5% and income-tax TDS of 0.1%');
+    expect(doc).toContain('25% of what you are owed 5 days before it leaves, and the remaining 75% 2 days after it ends');
+    expect(doc).toContain('within 3 months of the day you join');
+  });
+
+  it('adds a new policy to a database that already has the others, without touching them', async () => {
+    await t.ctx.db.delete(legalDocuments).where(eq(legalDocuments.slug, 'organiser-terms'));
+    await t.ctx.db.update(legalDocuments).set({ title: 'Edited terms' }).where(eq(legalDocuments.slug, 'terms'));
+    await seedContent(t.ctx.db);
+    const rows = await t.ctx.db.select().from(legalDocuments);
+    expect(rows.map((r) => r.slug).sort()).toEqual(['cancellation', 'organiser-terms', 'payments', 'privacy', 'terms']);
+    expect(rows.find((r) => r.slug === 'terms')!.title).toBe('Edited terms');
   });
 
   it('serves help questions grouped by topic', async () => {

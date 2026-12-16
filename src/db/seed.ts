@@ -59,10 +59,19 @@ export async function clearDatabase(db: Db) {
 export async function seedContent(db: Db) {
   await db.insert(settings).values({ key: 'company', value: COMPANY_SEED }).onConflictDoNothing();
 
-  const [docs] = await db.select({ n: count() }).from(legalDocuments);
-  if ((docs?.n ?? 0) === 0) {
+  // Add any document that doesn't exist yet (so a new policy reaches an existing database);
+  // documents already there are never overwritten, since they may have been edited.
+  const existing = new Set((await db.selectDistinct({ slug: legalDocuments.slug }).from(legalDocuments)).map((r) => r.slug));
+  const missing = LEGAL_SEED.map((doc, position) => ({ doc, position })).filter(({ doc }) => !existing.has(doc.slug));
+  if (missing.length > 0) {
     await db.insert(legalDocuments).values(
-      LEGAL_SEED.map((doc, i) => ({ ...doc, version: 1, position: i, effectiveFrom: POLICIES_EFFECTIVE_FROM })),
+      missing.map(({ doc, position }) => ({
+        ...doc,
+        version: 1,
+        position,
+        audience: doc.audience ?? 'traveller',
+        effectiveFrom: doc.effectiveFrom ?? POLICIES_EFFECTIVE_FROM,
+      })),
     );
   }
 
@@ -86,7 +95,8 @@ export async function seedContent(db: Db) {
 export async function seed(db: Db) {
   await seedContent(db);
   await db.transaction(async (tx) => {
-    await tx.insert(organisers).values(Object.values(SEED_ORGANISERS));
+    // The demo organisers sell already, so their applications are approved.
+    await tx.insert(organisers).values(Object.values(SEED_ORGANISERS).map((o) => ({ ...o, applicationStatus: 'approved' as const })));
     await tx.insert(trips).values(
       SEED_TRIPS.map(({ departures: _deps, ...trip }) => ({ ...trip, status: 'published' as const })),
     );

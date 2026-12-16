@@ -16,8 +16,10 @@ export function contentRoutes(ctx: AppContext) {
     res.json({ company: await getCompany(ctx) });
   });
 
-  router.get('/legal', cacheable, async (_req, res) => {
-    res.json({ documents: await listLegalDocuments(ctx) });
+  /** ?audience=organiser lists the partner portal's documents; travellers' by default. */
+  router.get('/legal', cacheable, async (req, res) => {
+    const audience = req.query.audience === 'organiser' ? 'organiser' : 'traveller';
+    res.json({ documents: await listLegalDocuments(ctx, audience) });
   });
 
   router.get('/legal/:slug', cacheable, async (req, res) => {

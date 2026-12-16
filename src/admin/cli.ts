@@ -1,6 +1,10 @@
 /**
- * Compass admin tasks until the admin portal exists. Run against the database in .env:
+ * Compass admin tasks from the command line. Day-to-day work (applications, trip review,
+ * cancellations, help requests) is in the admin panel at /admin in the web portal; this sets
+ * up who can open it. Run against the database in .env:
  *
+ *   npm run admin -- make-admin <phone>                   let this number into the admin panel
+ *   npm run admin -- remove-admin <phone>
  *   npm run admin -- trips:review                         trips waiting for review
  *   npm run admin -- trips:approve <tripId>               put a trip live
  *   npm run admin -- trips:reject <tripId> "<note>"       back to draft, with a note for the organiser
@@ -14,7 +18,8 @@ import { asc, eq } from 'drizzle-orm';
 import { loadConfig } from '../config.ts';
 import type { AppContext } from '../context.ts';
 import { openDatabase } from '../db/client.ts';
-import { organisers, trips } from '../db/schema.ts';
+import { organiserMembers, organisers, trips, users } from '../db/schema.ts';
+import { phone as phoneSchema } from '../lib/validation.ts';
 import { approveTrip, rejectTrip } from '../services/partner-trips.ts';
 import { mockPayments } from '../services/payments.ts';
 import { consoleSms } from '../services/sms.ts';
@@ -26,12 +31,28 @@ const log = pino({ level: 'warn' });
 const ctx: AppContext = { config, db: database.db, log, sms: consoleSms(log), payments: mockPayments() };
 
 function usage(): never {
-  throw new Error('Commands: trips:review, trips:approve <tripId>, trips:reject <tripId> "<note>", organisers, custom-cancellation <organiserId> on|off');
+  throw new Error('Commands: make-admin <phone>, remove-admin <phone>, trips:review, trips:approve <tripId>, trips:reject <tripId> "<note>", organisers, custom-cancellation <organiserId> on|off');
 }
 
 try {
   await database.migrate();
   switch (command) {
+    case 'make-admin': {
+      const phone = phoneSchema.parse(args[0] ?? '');
+      // Creates the account if this number has never signed in; they log in with an OTP as usual.
+      await ctx.db.insert(users).values({ phone, role: 'admin' }).onConflictDoUpdate({ target: users.phone, set: { role: 'admin' } });
+      console.log(`${phone} can now open the admin panel.`);
+      break;
+    }
+    case 'remove-admin': {
+      const phone = phoneSchema.parse(args[0] ?? '');
+      const [user] = await ctx.db.select().from(users).where(eq(users.phone, phone)).limit(1);
+      if (!user || user.role !== 'admin') throw new Error(`${phone} is not an admin.`);
+      const [member] = await ctx.db.select().from(organiserMembers).where(eq(organiserMembers.userId, user.id)).limit(1);
+      await ctx.db.update(users).set({ role: member ? 'organiser' : 'traveller' }).where(eq(users.id, user.id));
+      console.log(`${phone} is no longer an admin.`);
+      break;
+    }
     case 'trips:review': {
       const rows = await ctx.db
         .select({ id: trips.id, title: trips.title, organiser: organisers.name, submittedAt: trips.submittedAt })

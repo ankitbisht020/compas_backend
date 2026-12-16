@@ -11,6 +11,8 @@ import { depositPerSeat } from '../domain/pricing.ts';
 /** Sign in to the organiser portal with +91 98110 22334. */
 export const DEMO_PARTNER_PHONE = '9811022334';
 export const DEMO_ORGANISER_ID = 'parvati-trails';
+/** Signs in to the admin panel (/admin in the web portal). Development data only. */
+export const DEMO_ADMIN_PHONE = '9800000001';
 
 const FIRST = [
   ['Kabir', 'Male'], ['Ananya', 'Female'], ['Ishaan', 'Male'], ['Meera', 'Female'], ['Vikram', 'Male'],
@@ -29,6 +31,7 @@ export async function seedPartnerDemo(tx: Tx) {
     .values({ phone: DEMO_PARTNER_PHONE, name: 'Rohit Negi', gender: 'Male', city: 'Kasol', role: 'organiser' })
     .returning();
   await tx.insert(organiserMembers).values({ organiserId: DEMO_ORGANISER_ID, userId: owner!.id, role: 'owner' });
+  await tx.insert(users).values({ phone: DEMO_ADMIN_PHONE, name: 'Compass Team', role: 'admin' });
 
   await tx.insert(trips).values({
     id: 'hampta-pass',

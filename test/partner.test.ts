@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { organisers } from '../src/db/schema.ts';
+import { organisers, trips } from '../src/db/schema.ts';
 import { DEMO_PARTNER_PHONE } from '../src/db/seed-partner.ts';
 import { DEMO_PHONE } from '../src/db/seed.ts';
 import { seatPayout } from '../src/domain/fees.ts';
@@ -124,6 +124,91 @@ describe('overview and bookings', () => {
   });
 });
 
+describe('organiser application', () => {
+  const pdf = () => Buffer.from('%PDF-1.4\n1 0 obj << >> endobj\ntrailer << >>\n%%EOF\n');
+
+  it('collects business documents and waits for an admin to approve', async () => {
+    const { auth } = await t.signIn('9000000350');
+    const joined = await t.api
+      .post('/v1/partner/signup')
+      .set(auth)
+      .send({ name: 'Meera Rawat', businessName: 'Doon Hikers', businessType: 'Proprietorship', basedIn: 'Dehradun', tripsPerMonth: '1–3', acceptTerms: true })
+      .expect(201);
+    expect(joined.body.organiser).toMatchObject({ verified: false, application: { status: 'draft' } });
+    expect(joined.body.user.role).toBe('organiser');
+
+    const empty = (await t.api.get('/v1/partner/application').set(auth).expect(200)).body.application;
+    expect(empty.missing).toEqual(['pan', 'business_proof', 'bank_proof']);
+    expect(empty.requirements).toHaveLength(4);
+
+    // Only real PDFs and images, labelled with a known kind.
+    await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'pan').attach('file', Buffer.from('hello'), 'pan.txt').expect(400);
+    await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'aadhaar').attach('file', pdf(), 'a.pdf').expect(400);
+    const added = await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'pan').attach('file', pdf(), 'PAN card.pdf').expect(201);
+    expect(added.body.application.documents[0]).toMatchObject({ kind: 'pan', fileName: 'PAN card.pdf', mimeType: 'application/pdf' });
+    await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'business_proof').attach('file', await png(), 'gst.png').expect(201);
+
+    const early = await t.api.post('/v1/partner/application/submit').set(auth).expect(400);
+    expect(early.body.error).toMatchObject({ code: 'documents_missing', details: { missing: ['bank_proof'] } });
+    const bank = await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'bank_proof').attach('file', pdf(), 'cheque.pdf').expect(201);
+    const docId = bank.body.application.documents[2].id as string;
+
+    // Private: the organiser can open their file, nobody else can, and it isn't under /uploads.
+    const file = await t.api.get(`/v1/partner/application/documents/${docId}/file`).set(auth).expect(200);
+    expect(file.headers['content-type']).toBe('application/pdf');
+    expect(file.headers['cache-control']).toContain('no-store');
+    await t.api.get(`/v1/partner/application/documents/${docId}/file`).set(await partner()).expect(404);
+
+    // Trips can be drafted but not submitted before approval.
+    const trip = await t.api.post('/v1/partner/trips').set(auth).send({ title: 'Nag Tibba Weekend' }).expect(201);
+    const blocked = await t.api.post(`/v1/partner/trips/${trip.body.trip.id}/submit`).set(auth).expect(403);
+    expect(blocked.body.error.code).toBe('application_not_approved');
+
+    const submitted = await t.api.post('/v1/partner/application/submit').set(auth).expect(200);
+    expect(submitted.body.application.status).toBe('submitted');
+    await t.api.delete(`/v1/partner/application/documents/${docId}`).set(auth).expect(409); // locked while in review
+
+    // The admin reviews it.
+    await t.api.get('/v1/admin/summary').set(auth).expect(403);
+    const admin = await t.admin();
+    expect((await t.api.get('/v1/admin/summary').set(admin).expect(200)).body.applications).toBe(1);
+    const queue = (await t.api.get('/v1/admin/organisers?status=submitted').set(admin).expect(200)).body.organisers;
+    expect(queue).toEqual([expect.objectContaining({ id: 'doon-hikers', documents: 3, owner: { name: 'Meera Rawat', phone: '9000000350' } })]);
+    const detail = (await t.api.get('/v1/admin/organisers/doon-hikers').set(admin).expect(200)).body.organiser;
+    expect(detail.documents).toHaveLength(3);
+    await t.api.get(`/v1/admin/documents/${docId}/file`).set(admin).expect(200);
+
+    const rejected = await t.api.post('/v1/admin/organisers/doon-hikers/reject').set(admin).send({ note: 'The cheque is unreadable. Upload a clearer photo.' }).expect(200);
+    expect(rejected.body.organiser.application).toMatchObject({ status: 'rejected', note: expect.stringContaining('unreadable') });
+    expect((await t.api.get('/v1/partner/me').set(auth)).body.organiser.application.status).toBe('rejected');
+
+    // Fixed and sent again, then approved.
+    await t.api.delete(`/v1/partner/application/documents/${docId}`).set(auth).expect(200);
+    await t.api.post('/v1/partner/application/documents').set(auth).field('kind', 'bank_proof').attach('file', await png(), 'cheque.png').expect(201);
+    await t.api.post('/v1/partner/application/submit').set(auth).expect(200);
+    await t.api.post('/v1/admin/organisers/doon-hikers/approve').set(admin).expect(200);
+    await t.api.post('/v1/admin/organisers/doon-hikers/approve').set(admin).expect(409);
+    const me = (await t.api.get('/v1/partner/me').set(auth)).body.organiser;
+    expect(me).toMatchObject({ verified: true, application: { status: 'approved' } });
+
+    // Approved: submitting now only checks the trip itself.
+    const now = await t.api.post(`/v1/partner/trips/${trip.body.trip.id}/submit`).set(auth).expect(400);
+    expect(now.body.error.code).toBe('trip_incomplete');
+  });
+
+  it('reviews trips from the admin panel', async () => {
+    const admin = await t.admin();
+    await approveTrip(t.ctx, 'hampta-pass').catch(() => {}); // a draft can't be approved
+    await t.ctx.db.update(trips).set({ status: 'in_review' }).where(eq(trips.id, 'hampta-pass'));
+    const queue = (await t.api.get('/v1/admin/trips').set(admin).expect(200)).body.trips;
+    expect(queue.map((x: { id: string }) => x.id)).toEqual(['hampta-pass']);
+    const trip = (await t.api.get('/v1/admin/trips/hampta-pass').set(admin).expect(200)).body;
+    expect(trip).toMatchObject({ trip: { title: 'Hampta Pass Trek' }, organiser: { name: 'Parvati Trails' } });
+    const back = await t.api.post('/v1/admin/trips/hampta-pass/reject').set(admin).send({ note: 'Add the night camp details for day 3.' }).expect(200);
+    expect(back.body.trip).toMatchObject({ status: 'draft', reviewNote: 'Add the night camp details for day 3.' });
+  });
+});
+
 describe('creating a trip', () => {
   it('goes from draft to review to live', async () => {
     const auth = await partner();
@@ -170,7 +255,13 @@ describe('creating a trip', () => {
     await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2026-12-01', capacity: 10, price: 6999 }).expect(400);
     const dep = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-01-15', capacity: 12, price: 6999, minGroup: 6 }).expect(201);
     expect(dep.body.departures[0]).toMatchObject({ id: `${id}-2027-01-15`, end: '2027-01-17', bookingsCloseDays: 2, published: true });
-    await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 12, price: 7499 }).expect(201);
+    const added = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 12, price: 7499 }).expect(201);
+    // One departure per date: adding or moving onto a taken date is refused.
+    const twice = await t.api.post(`/v1/partner/trips/${id}/departures`).set(auth).send({ start: '2027-02-05', capacity: 8, price: 7499 }).expect(409);
+    expect(twice.body.error.code).toBe('date_taken');
+    const febId = (added.body.departures as { id: string; start: string }[]).find((d) => d.start === '2027-02-05')!.id;
+    await t.api.patch(`/v1/partner/departures/${febId}`).set(auth).send({ start: '2027-01-15' }).expect(409);
+    await t.api.patch(`/v1/partner/departures/${febId}`).set(auth).send({ start: '2027-02-05', price: 7499 }).expect(200);
 
     // Parvati has 2 live trips, so this one is checked first.
     const submitted = await t.api.post(`/v1/partner/trips/${id}/submit`).set(auth).expect(200);
@@ -233,8 +324,8 @@ describe('refund rules', () => {
     const booking = (await t.api.get(`/v1/bookings/${code}`).set(traveller.auth)).body.booking;
     expect(booking.cancellation).toEqual({ refundable: false, tiers: [] });
     expect(booking.summary).toMatchObject({ refundPercentNow: 0, noRefundFrom: null });
-    const cancelled = await t.api.post(`/v1/bookings/${code}/cancel`).set(traveller.auth).expect(200);
-    expect(cancelled.body.booking.refund).toBe(0);
+    const cancelled = await t.cancelBooking(code, traveller.auth);
+    expect(cancelled.refund).toBe(0);
 
     // The demo traveller's earlier booking still follows the standard rules.
     const demo = await t.signIn(DEMO_PHONE);

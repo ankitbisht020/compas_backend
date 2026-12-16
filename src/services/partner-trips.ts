@@ -301,6 +301,16 @@ export async function updateTrip(ctx: AppContext, organiserId: string, tripId: s
 export async function submitTrip(ctx: AppContext, organiserId: string, tripId: string) {
   const trip = await ownTrip(ctx.db, organiserId, tripId);
   if (trip.status === 'published') return getPartnerTrip(ctx, organiserId, tripId);
+  const org = await getOrganiserRow(ctx, organiserId);
+  if (org.applicationStatus !== 'approved') {
+    throw new ApiError(
+      403,
+      'application_not_approved',
+      org.applicationStatus === 'submitted'
+        ? 'Compass is still checking your business documents. You can submit trips once your application is approved.'
+        : 'Add your business documents and submit your application first. Trips go live once Compass approves it.',
+    );
+  }
   const [photos] = await ctx.db.select({ n: count() }).from(tripPhotos).where(eq(tripPhotos.tripId, tripId));
   const deps = await ctx.db.select().from(departures).where(eq(departures.tripId, tripId));
   const missing = missingForSubmit(trip, photos?.n ?? 0, deps);
@@ -457,6 +467,25 @@ export async function refreshTripSummary(tx: Tx, tripId: string) {
   await tx.update(trips).set({ price, maxGroup: group }).where(eq(trips.id, tripId));
 }
 
+/** One departure per date per trip: a second one on the same day is almost always a double click. Cancelled ones don't count. */
+async function assertDateFree(tx: Tx, tripId: string, start: string, exceptId?: string) {
+  const [clash] = await tx
+    .select({ id: departures.id })
+    .from(departures)
+    .where(
+      and(
+        eq(departures.tripId, tripId),
+        eq(departures.startDate, start),
+        ne(departures.status, 'cancelled'),
+        exceptId ? ne(departures.id, exceptId) : undefined,
+      ),
+    )
+    .limit(1);
+  if (clash) {
+    throw conflict('date_taken', 'This trip already has a departure on that date. Change its seats instead of adding another.');
+  }
+}
+
 export async function addDeparture(
   ctx: AppContext,
   organiserId: string,
@@ -465,6 +494,7 @@ export async function addDeparture(
 ) {
   await ownTrip(ctx.db, organiserId, tripId);
   await ctx.db.transaction(async (tx) => {
+    await assertDateFree(tx, tripId, input.start);
     const base = `${tripId}-${input.start}`;
     const taken = new Set(
       (await tx.select({ id: departures.id }).from(departures).where(eq(departures.tripId, tripId))).map((d) => d.id),
@@ -507,6 +537,7 @@ export async function updateDeparture(
     const minGroup = input.minGroup === undefined ? locked!.minGroup : input.minGroup;
     if (minGroup != null && minGroup > capacity) throw badRequest('The minimum group can’t be more than the seats.');
     const { start, ...rest } = input;
+    if (start && start !== locked!.startDate) await assertDateFree(tx, trip.id, start, departureId);
     await tx
       .update(departures)
       .set({ ...rest, startDate: start ?? locked!.startDate })

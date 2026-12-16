@@ -23,6 +23,11 @@ const schema = z
     MEDIA_BASE_URL: z.string().optional().transform((v) => (v?.trim() || '/uploads').replace(/\/$/, '')),
     /** Where uploaded images are saved in development, served at /uploads. */
     UPLOADS_DIR: z.string().optional().transform((v) => v?.trim() || 'uploads'),
+    /**
+     * Private files (organisers' business documents). Never served publicly: only through
+     * signed-in routes for the organiser and Compass admins. Use private cloud storage in production.
+     */
+    PRIVATE_DIR: z.string().optional().transform((v) => v?.trim() || '.data/private'),
     JWT_SECRET: z.string().optional().transform((v) => v || undefined),
     CORS_ORIGINS: z
       .string()
@@ -46,6 +51,7 @@ const schema = z
       jwtSecret: env.JWT_SECRET ?? DEV_JWT_SECRET,
       pgliteDir: path.resolve(env.PGLITE_DIR),
       uploadsDir: path.resolve(env.UPLOADS_DIR),
+      privateDir: path.resolve(env.PRIVATE_DIR),
       /** OTP codes are returned in API responses outside production, to make app development easy. */
       exposeDevOtp: !isProd,
     };

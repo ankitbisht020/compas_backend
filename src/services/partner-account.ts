@@ -6,6 +6,7 @@ import { addMonthsIso, LAUNCH_OFFER_MONTHS } from '../domain/fees.ts';
 import { todayIso } from '../lib/clock.ts';
 import { conflict, notFound } from '../lib/errors.ts';
 import type { BUSINESS_TYPES, TRIPS_PER_MONTH } from '../lib/validation.ts';
+import { applicationSummary } from './partner-application.ts';
 
 type OrganiserRow = typeof organisers.$inferSelect;
 
@@ -24,6 +25,8 @@ export function toPartnerOrganiserDto(o: OrganiserRow) {
     customCancellation: o.customCancellation,
     /** No commission on departures starting before this date. */
     commissionFreeUntil: o.commissionFreeUntil ?? undefined,
+    /** Compass checks each organiser's business documents before their trips can go live. */
+    application: applicationSummary(o),
   };
 }
 
@@ -38,7 +41,7 @@ export async function getPartnerMe(ctx: AppContext, userId: string) {
     .limit(1);
   if (!row) throw notFound('That account');
   return {
-    user: { id: row.user.id, name: row.user.name ?? undefined, phone: row.user.phone },
+    user: { id: row.user.id, name: row.user.name ?? undefined, phone: row.user.phone, role: row.user.role },
     organiser: row.organiser ? toPartnerOrganiserDto(row.organiser) : null,
     role: row.member?.role ?? null,
   };
@@ -100,7 +103,12 @@ export async function signUpPartner(
       commissionFreeUntil: addMonthsIso(today, LAUNCH_OFFER_MONTHS),
     });
     await tx.insert(organiserMembers).values({ organiserId: id, userId, role: 'owner' });
-    await tx.update(users).set({ name: input.name, role: 'organiser' }).where(eq(users.id, userId));
+    const [me] = await tx.select({ role: users.role }).from(users).where(eq(users.id, userId)).limit(1);
+    // An admin who also joins as an organiser stays an admin.
+    await tx
+      .update(users)
+      .set({ name: input.name, role: me?.role === 'admin' ? 'admin' : 'organiser' })
+      .where(eq(users.id, userId));
   });
   return getPartnerMe(ctx, userId);
 }

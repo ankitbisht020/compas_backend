@@ -34,7 +34,16 @@ export const COMPANY_SEED: CompanyDetails = {
 /** Date the first versions of the policies took effect. */
 export const POLICIES_EFFECTIVE_FROM = '2026-12-11';
 
-type LegalSeed = { slug: string; title: string; summary: string; sections: LegalSection[] };
+type LegalSeed = {
+  slug: string;
+  title: string;
+  summary: string;
+  sections: LegalSection[];
+  /** Travellers unless set. */
+  audience?: 'traveller' | 'organiser';
+  /** POLICIES_EFFECTIVE_FROM unless set. */
+  effectiveFrom?: string;
+};
 type FaqSeed = { title: string; items: { q: string; a: string; policy?: string }[] };
 
 const TERMS: LegalSeed = {
@@ -343,7 +352,131 @@ const PAYMENTS: LegalSeed = {
 };
 
 
-export const LEGAL_SEED: LegalSeed[] = [TERMS, PRIVACY, CANCELLATION, PAYMENTS];
+/** What organisers agree to when they join (partner portal sign-up). */
+const ORGANISER_TERMS: LegalSeed = {
+  slug: 'organiser-terms',
+  audience: 'organiser',
+  effectiveFrom: '2026-12-14',
+  title: 'Organiser agreement',
+  summary: `The agreement between you and {{brand}} when you list and run trips on {{brand}}.`,
+  sections: [
+    {
+      heading: 'What this agreement covers',
+      blocks: [
+        `{{brand}} is a marketplace where travellers find and book group trips run by independent organisers like you. You run the trip; {{brand}} lists it, takes bookings and payments, and pays you. By creating an organiser account you agree to this agreement and our Privacy policy, for yourself and for the business you name when you join.`,
+      ],
+    },
+    {
+      heading: 'Your account and verification',
+      blocks: [
+        [
+          'You must be 18 or older and allowed to run trips in India. The business details you give must be true and kept up to date.',
+          `Before we pay you, we verify your PAN, the owner's ID proof and your bank account. We may ask for more documents, such as a GST certificate or proof of past trips.`,
+          `Your first 3 trips are checked by the {{brand}} team before they go live. After that, trips you submit go live straight away, and we may still review or remove them.`,
+          'You are responsible for everything done from your account. Tell us at once if you think someone else has used it.',
+        ],
+      ],
+    },
+    {
+      heading: 'Listing trips',
+      blocks: [
+        [
+          'Describe each trip honestly: the itinerary, what is and isn’t included, stays, transport, difficulty and age limits. Travellers book on the strength of your listing.',
+          'Use only photos you took or have the right to use, and that show the actual trip.',
+          `Prices are per person and include {{gstPercent}} GST. Each departure can have its own price. The price a traveller pays is the price shown when they booked; later changes don't affect existing bookings.`,
+          `Travellers pay {{depositPercent}} to book and the rest {{balanceDays}} days before departure. These rules are the same on every trip.`,
+        ],
+      ],
+    },
+    {
+      heading: 'Fees',
+      blocks: [
+        'For each confirmed booking we keep:',
+        [
+          `{{brand}} commission of {{commissionPercent}} of the price, plus {{gstOnFeesPercent}} GST on the commission.`,
+          `The payment gateway fee of {{gatewayPercent}} of the price, plus {{gstOnFeesPercent}} GST on it.`,
+          `GST TCS of {{tcsPercent}} and income-tax TDS of {{tdsPercent}}, both on the price before GST. We deposit these with the government in your name, so you can claim them back in your returns.`,
+        ],
+        `Launch offer: no commission on departures that start within {{launchOfferMonths}} months of the day you join. The gateway fee, TCS and TDS still apply.`,
+        'Every payout shows this breakdown. We will give you at least 30 days’ notice before changing our fees, and changes never apply to bookings already made.',
+      ],
+    },
+    {
+      heading: 'Payouts',
+      blocks: [
+        `For each departure we pay you {{payoutBeforePercent}} of what you are owed {{payoutBeforeDays}} days before it leaves, and the remaining {{payoutAfterPercent}} {{payoutAfterDays}} days after it ends.`,
+        'Payouts go only to your verified bank account. We may hold a payout while a traveller complaint about that departure is open, while your verification is incomplete, or if we suspect fraud, and we will tell you why.',
+        'Refunds to travellers that are your responsibility (see below) are taken from your payouts. If your payouts are not enough to cover them, you agree to pay us the difference.',
+      ],
+    },
+    {
+      heading: 'When travellers cancel',
+      blocks: [
+        `Travellers can cancel from the app. Unless we have agreed otherwise, your trips use the standard {{brand}} refund rules: {{refund1Percent}} back {{refund1Days}} or more days before departure, {{refund2Percent}} from {{refund2Days}} days, {{refund3Percent}} from {{refund3Days}} days, and nothing after that. Refunds are a share of what the traveller has paid.`,
+        `Some organisers may set their own rules for a trip, or make it non-refundable, once {{brand}} has turned this on for their account. A booking always follows the rules shown when it was made.`,
+        `{{brand}} works out and pays each refund automatically. You keep your share of whatever the traveller doesn't get back.`,
+      ],
+    },
+    {
+      heading: 'When you cancel or change a trip',
+      blocks: [
+        'If you cancel a departure that has bookings, for any reason, every traveller gets 100% of what they paid back, and this comes from your payouts. Offer another date where you can.',
+        'Avoid cancelling. Cancelling departures often, or late, may lead to your trips being hidden or your account being suspended.',
+        'You may change an itinerary during a trip for weather, road conditions or safety. Major changes that are within your control are treated as a partial cancellation, and we will work out a fair refund with you.',
+      ],
+    },
+    {
+      heading: 'Running the trip',
+      blocks: [
+        [
+          'You are responsible for running each trip as listed, including transport, stays, meals, permits and trip leaders.',
+          'Use licensed vehicles and drivers, and stays that are safe and legally run. Get every permit the trip needs.',
+          'Each departure needs a trip leader who knows the route, can give basic first aid and can be reached by phone. Add the leader in the portal before the trip.',
+          'Tell us within 24 hours about any accident, injury, serious complaint or police matter on a trip.',
+        ],
+      ],
+    },
+    {
+      heading: 'Travellers’ personal data',
+      blocks: [
+        'The traveller list gives you names, ages, phone numbers and emergency contacts so you can run the trip safely. Use them only for that trip.',
+        [
+          'Don’t use them for marketing or share them with anyone who isn’t helping run the trip.',
+          'Keep them secure and delete any copies, such as downloaded lists, within 30 days after the trip ends.',
+          `Don’t ask travellers you met through {{brand}} to book or pay outside {{brand}}.`,
+        ],
+      ],
+    },
+    {
+      heading: 'Reviews',
+      blocks: [
+        'Travellers can review a trip after it ends. Don’t offer anything in return for reviews, write reviews of your own trips, or pressure travellers about what they write. You can reply to reviews, and report ones that break our rules.',
+      ],
+    },
+    {
+      heading: 'Suspension and closing your account',
+      blocks: [
+        `We may hide your trips or suspend your account if you break this agreement, if travellers' safety is at risk, or if the law requires it. Where we can, we will tell you first and give you a chance to fix the problem.`,
+        'You can close your account at any time. Departures that already have bookings must still run, or be cancelled under this agreement, and payouts and refunds for them are settled as usual.',
+      ],
+    },
+    {
+      heading: 'Responsibility',
+      blocks: [
+        `You run the trips and are responsible to travellers for them. You agree to cover {{brand}}'s losses from claims that arise from how a trip was run or from you breaking this agreement. {{brand}} is responsible for the booking and payment service, and its total liability to you is limited to the fees it earned from your bookings in the 12 months before the claim.`,
+      ],
+    },
+    {
+      heading: 'Changes and contact',
+      blocks: [
+        'We may update this agreement. We will tell you at least 30 days before changes take effect; if you keep listing trips after that, the new version applies. Indian law governs this agreement.',
+        `Questions: write to {{supportEmail}}.`,
+      ],
+    },
+  ],
+};
+
+export const LEGAL_SEED: LegalSeed[] = [TERMS, PRIVACY, CANCELLATION, PAYMENTS, ORGANISER_TERMS];
 
 export const FAQ_SEED: FaqSeed[] = [
   {

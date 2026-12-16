@@ -4,9 +4,10 @@ import type { AppContext } from '../context.ts';
 import { currentUserId, requireAuth } from '../lib/auth.ts';
 import { badRequest, notFound } from '../lib/errors.ts';
 import { imageUpload } from '../lib/uploads.ts';
-import { profileBody, requestBody, travellerBody } from '../lib/validation.ts';
+import { profileBody, requestBody, supportReplyBody, supportTicketBody, travellerBody } from '../lib/validation.ts';
 import { listMyBookings } from '../services/bookings.ts';
 import { createRequest, listMyRequests } from '../services/requests.ts';
+import { createTicket, getMyTicket, listMyTickets, replyToMyTicket } from '../services/support.ts';
 import { addSavedTraveller, listSavedTravellers, removeSavedTraveller, updateSavedTraveller } from '../services/travellers.ts';
 import {
   deleteAccount,
@@ -97,6 +98,21 @@ export function meRoutes(ctx: AppContext) {
   router.delete('/travellers/:id', async (req, res) => {
     await removeSavedTraveller(ctx, currentUserId(res), travellerId(req.params.id));
     res.status(204).end();
+  });
+
+  /* Help requests to the Compass team */
+  router.get('/support', async (_req, res) => {
+    res.json({ tickets: await listMyTickets(ctx, currentUserId(res)) });
+  });
+  router.post('/support', async (req, res) => {
+    res.status(201).json({ ticket: await createTicket(ctx, currentUserId(res), supportTicketBody.parse(req.body)) });
+  });
+  router.get('/support/:id', async (req, res) => {
+    res.json({ ticket: await getMyTicket(ctx, currentUserId(res), req.params.id) });
+  });
+  router.post('/support/:id/messages', async (req, res) => {
+    const { body } = supportReplyBody.parse(req.body);
+    res.status(201).json({ ticket: await replyToMyTicket(ctx, currentUserId(res), req.params.id, body) });
   });
 
   return router;
